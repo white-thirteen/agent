@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
@@ -51,6 +52,7 @@ class QwenLocalEmbeddings(Embeddings):
         self._future = None
         self._close_future = None
         self.profile: EmbeddingProfile | None = None
+        self._query_cache: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
 
     def _load(self):
         import torch
@@ -178,19 +180,38 @@ class QwenLocalEmbeddings(Embeddings):
         ),
     )
     async def aembed_query(self, text: str) -> list[float]:
+        cache_key = (self.profile.key, text) if self.profile is not None else None
+        cached = None
+        with self._lock:
+            if self._closed:
+                raise KnowledgeError("embedding_unavailable")
+            if cache_key is not None and cache_key in self._query_cache:
+                self._query_cache.move_to_end(cache_key)
+                cached = self._query_cache[cache_key]
         if (rt := get_current_run_tree()) and self.profile is not None:
             rt.metadata.update(
                 {
                     "model": self.profile.model,
                     "provider": self.profile.provider,
                     "dimensions": self.profile.dimensions,
+                    "cache_hit": cached is not None,
                 }
             )
-        return (await self._async_call(self._encode, [text], True))[0]
+        if cached is not None:
+            return list(cached)
+        vector = (await self._async_call(self._encode, [text], True))[0]
+        if cache_key is not None:
+            with self._lock:
+                if not self._closed:
+                    self._query_cache[cache_key] = tuple(vector)
+                    if len(self._query_cache) > 128:
+                        self._query_cache.popitem(last=False)
+        return vector
 
     async def aclose(self):
         with self._lock:
             self._closed = True
+            self._query_cache.clear()
             if self._close_future is None:
                 self._close_future = self._executor.submit(self._release)
         # Queue disposal behind the active kernel so freeing tensors also stays off-loop.

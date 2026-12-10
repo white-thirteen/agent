@@ -404,7 +404,24 @@ def build_knowledge_graph(
                         or observation.context
                         != canonical([e.model_dump() for e in observation.evidence])
                         or any(digest(e.content) != e.content_hash for e in observation.evidence)
-                        or any(c.reranker_score is None for c in observation.candidates)
+                        or any(
+                            c.reranker_score is None
+                            for c in observation.candidates[
+                                : min(
+                                    max(3, state["retrieval_query"]["top_k"]),
+                                    len(observation.candidates),
+                                )
+                            ]
+                        )
+                        or any(
+                            c.reranker_score is not None
+                            for c in observation.candidates[
+                                min(
+                                    max(3, state["retrieval_query"]["top_k"]),
+                                    len(observation.candidates),
+                                ) :
+                            ]
+                        )
                         or any(
                             not any(
                                 all(

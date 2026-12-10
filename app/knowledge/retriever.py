@@ -151,6 +151,9 @@ class HybridRetriever:
                 candidates = found.candidates
                 from app.knowledge.reranker import BGE_REVISION
 
+                rerank_window = min(3, len(candidates))
+                score_window = min(max(3, query.top_k), len(candidates))
+                rerank_candidates = candidates[:score_window]
                 with trace(
                     "bge_reranker",
                     run_type="chain",
@@ -158,14 +161,16 @@ class HybridRetriever:
                         "model": "BAAI/bge-reranker-base",
                         "revision": BGE_REVISION,
                         "rerank_order_policy": "rrf-top3-bge-local-v1",
-                        "scored_candidate_count": len(candidates),
-                        "rerank_window_size": min(3, len(candidates)),
+                        "scored_candidate_count": score_window,
+                        "rerank_window_size": rerank_window,
                         "before_chunk_ids": [c.scores.chunk_id for c in candidates],
                     },
                 ) as rerank_run:
                     scores = (
-                        await self.reranker.score(query.query, [c.evidence for c in candidates])
-                        if candidates
+                        await self.reranker.score(
+                            query.query, [c.evidence for c in rerank_candidates]
+                        )
+                        if rerank_candidates
                         else []
                     )
                     order = local_rerank_order(
@@ -177,9 +182,9 @@ class HybridRetriever:
                                 c.scores.chunk_id,
                                 c.scores.content_hash,
                             )
-                            for c in candidates
+                            for c in rerank_candidates
                         ],
-                    )
+                    ) + tuple(range(score_window, len(candidates)))
                     rerank_run.end(
                         outputs={
                             "raw_scores": list(scores),
@@ -202,11 +207,12 @@ class HybridRetriever:
                     truncated = False
                     diagnostics = []
                     for index in order:
-                        candidate, score = candidates[index], scores[index]
+                        candidate = candidates[index]
+                        score = scores[index] if index < score_window else None
                         diagnostics.append(
                             candidate.scores.model_copy(update={"reranker_score": score})
                         )
-                        if len(selected) >= query.top_k:
+                        if score is None or len(selected) >= query.top_k:
                             continue
                         evidence = candidate.evidence.model_copy(update={"retrieval_score": score})
                         packed = canonical([item.model_dump() for item in [*selected, evidence]])

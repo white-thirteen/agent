@@ -40,8 +40,11 @@ class Embeddings:
 async def test_local_order_scores_suffix_and_default():
     class Reranker:
         async def score(self, query, candidates):
-            assert [c.document_id for c in candidates] == list("abcde")
-            return [1.0, 3.0, 2.0, 100.0, 200.0]
+            if len(candidates) == 5:
+                assert [c.document_id for c in candidates] == list("abcde")
+                return [1.0, 3.0, 2.0, 100.0, 200.0]
+            assert [c.document_id for c in candidates] == list("abc")
+            return [1.0, 3.0, 2.0]
 
     result = await HybridRetriever(Repository(), Embeddings(), Reranker(), "profile", 30).search(
         SearchQuery(query="question", top_k=5), identity=IDENTITY
@@ -49,7 +52,42 @@ async def test_local_order_scores_suffix_and_default():
     assert [e.document_id for e in result.evidence] == list("bcade")
     assert [e.retrieval_score for e in result.evidence] == [3, 2, 1, 100, 200]
     assert [c.reranker_score for c in result.candidates] == [3, 2, 1, 100, 200]
+
+    top3_result = await HybridRetriever(
+        Repository(), Embeddings(), Reranker(), "profile", 30
+    ).search(SearchQuery(query="question", top_k=3), identity=IDENTITY)
+    assert [e.document_id for e in top3_result.evidence] == list("bca")
+    assert [e.retrieval_score for e in top3_result.evidence] == [3, 2, 1]
+    assert [c.reranker_score for c in top3_result.candidates] == [3, 2, 1, None, None]
     assert Settings(_env_file=None).knowledge_retrieval_mode == "dense"
+
+
+async def test_budget_skip_never_promotes_unscored_tail_into_evidence():
+    class BudgetRepo:
+        async def hybrid_candidates(self, vector, query, profile, domain):
+            return (
+                1,
+                [
+                    evidence("a", 1.0).model_copy(update={"content": "short a"}),
+                    evidence("b", 1.0).model_copy(update={"content": " ".join(["big"] * 3000)}),
+                    evidence("c", 1.0).model_copy(update={"content": "short c"}),
+                    evidence("d", 1.0).model_copy(update={"content": "short d"}),
+                ],
+                [],
+            )
+
+    class Top3Reranker:
+        async def score(self, query, candidates):
+            assert [c.document_id for c in candidates] == ["a", "b", "c"]
+            return [3.0, 2.0, 1.0]
+
+    result = await HybridRetriever(
+        BudgetRepo(), Embeddings(), Top3Reranker(), "profile", 30
+    ).search(SearchQuery(query="question", top_k=3), identity=IDENTITY)
+    assert result.truncated is True
+    assert [e.document_id for e in result.evidence] == ["a", "c"]
+    assert [e.retrieval_score for e in result.evidence] == [3.0, 1.0]
+    assert [c.reranker_score for c in result.candidates] == [3.0, 2.0, 1.0, None]
 
 
 def test_order_short_prefix_ties_and_score_alignment():
@@ -64,12 +102,12 @@ def test_order_short_prefix_ties_and_score_alignment():
 async def test_full_pool_oversize_and_deadline_still_fail():
     class Tokenizer:
         def __call__(self, query, passage, **kwargs):
-            return {"input_ids": [1] * (513 if passage.endswith("d") else 10)}
+            return {"input_ids": [1] * (513 if passage.endswith("c") else 10)}
 
     reranker = BGEReranker(Settings(_env_file=None))
     reranker._model = SimpleNamespace(tokenizer=Tokenizer(), model=None)
     try:
-        # The oversized fourth RRF candidate must fail before any inference.
+        # An oversized Top3 candidate must fail before any inference.
         with pytest.raises(KnowledgeError, match="rerank_input_too_long"):
             await HybridRetriever(Repository(), Embeddings(), reranker, "profile", 30).search(
                 SearchQuery(query="question"), identity=IDENTITY

@@ -1,5 +1,28 @@
 # 当前交接状态
 
+## V5：RAG 检索性能与质量优化（2026-12-10，待主 Agent / Codex 验收）
+
+在保留 V4 六阶段 LangSmith Tracing 字段与隔离测试库 `agent_demo_test`（18 份语料、22 个有效问题）同口径评测条件下，按“BGE Reranker → Query Embedding → Dense/Sparse/RRF”顺序完成 V5 逐项优化与对照验证（未改 V6 State/Message 或 V7 KV Cache，未提交 Git）：
+
+1. **逐项优化与效果**：
+   - **BGE Reranker（`app/knowledge/retriever.py`、`app/core/config.py`）**：`HybridRetriever.search` 仅对 `score_window = min(max(3, query.top_k), len(candidates))` 候选调用 `reranker.score`（默认 `top_k=3` 时仅评分 Top3，不再对第 4~10 位做无用评分；`top_k>3` 时保证所有可能进入 `evidence` 的候选均有原始 BGE logit，不混入路线原生分数），默认 `reranker_batch_size` 由 `2` 调至 `8`，并配合 `embedding_cpu_threads` 由 `2` 调至 `8`。
+     - **耗时**：`bge_reranker` 冷启动首题 `4172.36 ms → 257.79 ms`，后 21 题（Run 2..22，排除首题预热）稳态均值 `1664.64 ms → 211.28 ms`（**-87.3%**，中位数 `1673.25 ms → 212.75 ms`）。
+     - **质量**：在 `agent_demo_test` 18 份语料 / 22 个有效问题上，`Recall@3=0.6665`、`NDCG@3=0.9516`、`Recall@10=0.9189`、`NDCG@10=0.9573`、`bge_reordered_questions=12/22` 与 V4 一致，且逐题对比 22/22 题的 Top3 排名与最终 `evidence` 完全一致（`MISMATCHES: []`；在已核验的 22 题与指标范围内无质量下降）。
+   - **Query Embedding（`app/core/config.py`、`app/knowledge/embedding.py`）**：`embedding_cpu_threads` 由 `2` 调至 `8`（匹配 16 核 CPU 下的 PyTorch 默认并行度）；在 `QwenLocalEmbeddings.aembed_query` 增加有界内存 LRU 查询缓存（上限 128，按 `(profile.key, text)` 隔离，仅在真实模型初始化后启用，并在 `query_embedding` Span `metadata.cache_hit` 记录命中）。
+     - **耗时**：22 个不同问题冷缓存下，`query_embedding` 冷启动首题 `1859.54 ms → 470.74 ms`，稳态均值 `292.35 ms → 165.63 ms`（**-43.3%**，中位数 `296.77 ms → 164.07 ms`）；重复查询命中缓存 <1 ms。
+   - **Dense / Sparse / RRF 融合（`app/knowledge/fusion.py`）**：在 22 题上对照 `k∈{60,40,20}` 与 `dense/sparse` 权重 `(1.0,1.0)`/`(1.0,0.7)`/`(1.0,0.5)`：降低 Sparse 权重会导致 `Recall@3` 由 `0.6665` 降至 `0.6399`、`BGE NDCG@3` 由 `0.9516` 降至 `0.9268~0.9290`（双路共识排序增益受损）；`k=40/20` 与 `k=60` 指标一致。保留 `k=60, weights=(1.0, 1.0)`，维持 `RetrievalProfile` 兼容与 `0.69 ms` 融合耗时。
+2. **V4 vs V5 对照（`agent_demo_test`，18 份语料 / 22 题）**：
+   - `Query Embedding` 稳态均值：`292.35 ms → 165.63 ms`（重复查询缓存命中 <1 ms）
+   - `BGE Reranker` 稳态均值：`1664.64 ms → 211.28 ms`
+   - `RRF Fusion` 稳态均值：`0.67 ms → 0.69 ms`
+   - `Recall@3`（BGE）：`0.6665 → 0.6665`
+   - `NDCG@3`（BGE）：`0.9516 → 0.9516`
+3. **已知限制、QA 闭环与历史债务**：
+   - **BGE 动态评分窗口与预算截断约束**：`HybridRetriever.search` 使用动态评分窗口 `score_window = min(max(3, query.top_k), len(candidates))`（默认 `top_k<=3` 时仅评分 Top3，第 4~10 位 `RetrievalCandidate.reranker_score` 为 `None`；`top_k>3` 时覆盖所有可能进入 `evidence` 的候选）。`context_packing` 强制执行 `if score is None or len(selected) >= query.top_k: continue`，禁止未评分尾部候选进入 `evidence`；当已评分候选因 token/字节预算超限被跳过时，不再由未评分尾部候选替补，而是仅返回预算内的已评分 `evidence` 并标记 `truncated=True`。
+   - **Embedding 缓存生命周期二次校验**：`QwenLocalEmbeddings.aembed_query` 在读缓存与写缓存前均在 `with self._lock:` 下校验 `not self._closed`，`aclose()` 持同一锁清空 `_query_cache`，防止关闭竞态下在途推理将向量写回已关闭实例。
+   - **CPU 全局互斥与并发边界**：`embedding_cpu_threads=8` 基于 16 核开发机实测，低核数容器部署可通过 `.env` 覆盖 `AGENT_EMBEDDING_CPU_THREADS`；CPU 推理（`QwenLocalEmbeddings` 与 `BGEReranker`）共用进程级全局互斥锁 `cpu_capacity = Lock()`，采用**非排队、快速失败**策略（当提交时 `cpu_capacity` 仍被占用，并发请求直接返回 `embedding_busy` / `rerank_busy`；已命中 `QwenLocalEmbeddings` 内存 LRU 缓存的查询不获取 `cpu_capacity`），且**不支持 SingleFlight**（同 Key 并发 Miss 不合并排队，第 2 个请求在容量仍被占用时直接快速失败）。
+   - **独立 QA 与历史债务记录**：Codex 独立 QA（`codex-cli 0.175.0`，`gpt-6.1-terra` / `high` / `-s read-only`）已完成两轮静态复测，`V5-QA-001`（P2）与 `V5-QA-002`（P2）均已关闭、6 个修改文件定向 `ruff check --no-cache` 与 `git diff --check` 通过；动态 `pytest` 在 `-s read-only` 沙盒内因无可用临时目录受阻未运行，由主 Agent 在同工作区实测通过（`41 passed, 1 skipped`）。全仓 `ruff check --no-cache .` 检出的 515 项既有历史文件问题（如 `app/core/errors.py` 与历史 QA 脚本）记录为历史技术债务，不纳入 V5 阻断范围。
+
 ## V4：RAG Tracing 与观测基线验收（2026-12-10，待主 Agent / Codex 验收）
 
 已完成 V4 阶段 RAG Tracing 埋点核验（Hybrid 六阶段 + Dense-only 三阶段）、数据边界隔离修正、BGE 口径核实及 Context/KV Cache 单次基线核验（仅增观测，未修改检索算法、TopK、RRF 参数、BGE 策略、Prompt、State/Message 结构，未提交 Git）：

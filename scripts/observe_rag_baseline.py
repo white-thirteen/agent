@@ -409,9 +409,16 @@ async def observe_context_and_cache(settings: Settings) -> dict:
     finally:
         await cp_pool.close()
 
+    from psycopg.conninfo import conninfo_to_dict
+
+    db_label = (
+        conninfo_to_dict(settings.database_url.get_secret_value()).get("dbname", "unknown")
+        if settings.database_url is not None
+        else "unknown"
+    )
     return {
         "boundary": {
-            "database": settings.postgres_db,
+            "database": db_label,
             "sample_count": 1,
             "statistical_basis": "single_request_observation_not_stable_average",
         },

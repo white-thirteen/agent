@@ -257,3 +257,102 @@ else:
     subprocess.run(
         [sys.executable, "-c", code], env=environment, check=True, capture_output=True, text=True
     )
+
+
+async def test_query_embedding_lru_cache_isolation_eviction_and_errors():
+    from app.knowledge.models import EmbeddingProfile
+
+    embeddings = QwenLocalEmbeddings(Settings(_env_file=None))
+    embeddings.profile = EmbeddingProfile(
+        revision="r1",
+        weights_revision="w1",
+        query_prompt="p1",
+    )
+    calls: list[str] = []
+    should_fail = False
+
+    def fake_encode(texts, query):
+        nonlocal should_fail
+        assert query is True
+        if should_fail:
+            raise KnowledgeError("embedding_unavailable")
+        calls.append(texts[0])
+        base = float(len(calls))
+        return [[base] + [0.0] * 1023]
+
+    embeddings._encode = fake_encode
+    try:
+        # Hit + immutability of cached tuple against caller mutation
+        v1 = await embeddings.aembed_query("q0")
+        assert len(calls) == 1
+        v1[0] = 999.0
+        v1_cached = await embeddings.aembed_query("q0")
+        assert len(calls) == 1
+        assert v1_cached[0] == 1.0
+
+        # Profile isolation
+        embeddings.profile = EmbeddingProfile(
+            revision="r2",
+            weights_revision="w1",
+            query_prompt="p1",
+        )
+        v_other = await embeddings.aembed_query("q0")
+        assert len(calls) == 2
+        assert v_other[0] == 2.0
+
+        # LRU eviction at capacity 128
+        for i in range(1, 128):
+            await embeddings.aembed_query(f"q{i}")
+        assert len(calls) == 129
+        # Touch q0 so q1 becomes least-recently-used
+        await embeddings.aembed_query("q0")
+        assert len(calls) == 129
+        await embeddings.aembed_query("q128")
+        assert len(calls) == 130
+        await embeddings.aembed_query("q0")
+        assert len(calls) == 130
+        await embeddings.aembed_query("q1")
+        assert len(calls) == 131
+
+        # Exception is not cached
+        should_fail = True
+        with pytest.raises(KnowledgeError, match="embedding_unavailable"):
+            await embeddings.aembed_query("fail-query")
+        should_fail = False
+        await embeddings.aembed_query("fail-query")
+        assert len(calls) == 132
+    finally:
+        await embeddings.aclose()
+
+    with pytest.raises(KnowledgeError, match="embedding_unavailable"):
+        await embeddings.aembed_query("q0")
+
+
+async def test_query_embedding_cache_does_not_populate_after_concurrent_close():
+    from threading import Event
+
+    from app.knowledge.models import EmbeddingProfile
+
+    embeddings = QwenLocalEmbeddings(Settings(_env_file=None))
+    embeddings.profile = EmbeddingProfile(
+        revision="r1",
+        weights_revision="w1",
+        query_prompt="p1",
+    )
+    entered, release = Event(), Event()
+
+    def slow_encode(texts, query):
+        entered.set()
+        release.wait()
+        return [[1.0] + [0.0] * 1023]
+
+    embeddings._encode = slow_encode
+    task = asyncio.create_task(embeddings.aembed_query("race-query"))
+    await asyncio.to_thread(entered.wait)
+    close_task = asyncio.create_task(embeddings.aclose())
+    await asyncio.sleep(0.01)
+    release.set()
+    vector = await task
+    await close_task
+    assert len(vector) == 1024
+    assert len(embeddings._query_cache) == 0

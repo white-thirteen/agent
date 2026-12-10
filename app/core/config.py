@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     embedding_model_path: Path = Path("D:/AI/models/qwen3-embedding-0.6b")
     embedding_batch_size: int = Field(default=1, ge=1, le=16)
     embedding_max_input_tokens: int = Field(default=1024, ge=700, le=32768)
-    embedding_cpu_threads: int = Field(default=2, ge=1, le=16)
+    embedding_cpu_threads: int = Field(default=8, ge=1, le=16)
     embedding_dtype: Literal["bfloat16", "float32"] = "bfloat16"
     embedding_timeout_seconds: float = Field(default=8, gt=0, allow_inf_nan=False)
     embedding_startup_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     reranker_model_path: Path = Path(
         "D:/AI/models/bge-reranker-base/2cfc18c9415c912f9d8155881c133215df768a70"
     )
-    reranker_batch_size: int = Field(default=2, ge=1, le=16)
+    reranker_batch_size: int = Field(default=8, ge=1, le=16)
     reranker_timeout_seconds: float = Field(default=15, gt=0, allow_inf_nan=False)
     reranker_startup_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
 
