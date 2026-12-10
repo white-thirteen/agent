@@ -49,22 +49,42 @@ class VectorRetriever:
                 candidates = await self.repository.search(vector, self.profile, query.domain)
         except TimeoutError:
             raise KnowledgeError("retrieval_timeout") from None
-        selected = []
-        context = "[]"
-        truncated = False
-        for candidate in candidates[: query.top_k]:
-            packed = canonical([item.model_dump() for item in [*selected, candidate]])
-            if token_count(packed) > 2400 or len(packed.encode("utf-8")) > 24 * 1024:
-                truncated = True
-                continue
-            selected.append(candidate)
-            context = packed
+        with trace(
+            "context_packing",
+            run_type="chain",
+            inputs={
+                "input_candidate_count": len(candidates),
+                "requested_top_k": query.top_k,
+                "token_budget": 2400,
+                "byte_budget": 24 * 1024,
+            },
+        ) as pack_run:
+            selected = []
+            context = "[]"
+            truncated = False
+            for candidate in candidates[: query.top_k]:
+                packed = canonical([item.model_dump() for item in [*selected, candidate]])
+                if token_count(packed) > 2400 or len(packed.encode("utf-8")) > 24 * 1024:
+                    truncated = True
+                    continue
+                selected.append(candidate)
+                context = packed
+            packed_tokens = token_count(context)
+            pack_run.end(
+                outputs={
+                    "final_evidence_count": len(selected),
+                    "context_tokens": packed_tokens,
+                    "token_budget": 2400,
+                    "truncated": truncated,
+                    "selected_chunk_ids": [item.chunk_id for item in selected],
+                }
+            )
         return SearchResult(
             status="found" if selected else "empty",
             evidence=tuple(selected),
             embedding_profile=self.profile,
             query_fingerprint=digest(query.query),
-            context_tokens=token_count(context),
+            context_tokens=packed_tokens,
             truncated=truncated,
             embedding_request_attempts=1,
             candidate_count=len(candidates),

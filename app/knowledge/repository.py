@@ -14,6 +14,28 @@ from app.knowledge.sparse import INDEX_NAME, check_sparse_ready, lock_publicatio
 HYBRID_DATABASE_TIMEOUT_SECONDS = 5
 
 
+def _dense_trace_inputs(top_k: int):
+    return lambda inputs: {
+        "top_k": top_k,
+        "embedding_profile": inputs.get("profile"),
+        "domain": inputs.get("domain"),
+    }
+
+
+def _dense_trace_outputs(top_k: int):
+    return lambda output: (
+        {
+            "top_k": top_k,
+            "recall_count": len(output),
+            "scores": [item.retrieval_score for item in output],
+            "chunk_ids": [item.chunk_id for item in output],
+            "evidence_ids": [item.evidence_id for item in output],
+        }
+        if output is not None
+        else {}
+    )
+
+
 class KnowledgeRepository:
     def __init__(self, pool):
         self.pool = pool
@@ -165,6 +187,12 @@ class KnowledgeRepository:
                     "UPDATE knowledge_index_state SET watermark=watermark+1 WHERE singleton"
                 )
 
+    @traceable(
+        name="dense_search",
+        run_type="retriever",
+        process_inputs=_dense_trace_inputs(5),
+        process_outputs=_dense_trace_outputs(5),
+    )
     async def search(self, vector, profile: str, domain: str | None):
         vector = validate_vectors([vector], 1)[0]
         try:
@@ -261,22 +289,8 @@ class KnowledgeRepository:
     @traceable(
         name="dense_search",
         run_type="retriever",
-        process_inputs=lambda inputs: {
-            "top_k": 10,
-            "embedding_profile": inputs.get("profile"),
-            "domain": inputs.get("domain"),
-        },
-        process_outputs=lambda output: (
-            {
-                "top_k": 10,
-                "recall_count": len(output),
-                "scores": [item.retrieval_score for item in output],
-                "chunk_ids": [item.chunk_id for item in output],
-                "evidence_ids": [item.evidence_id for item in output],
-            }
-            if output is not None
-            else {}
-        ),
+        process_inputs=_dense_trace_inputs(10),
+        process_outputs=_dense_trace_outputs(10),
     )
     async def _fetch_dense_candidates(
         self,

@@ -1,5 +1,6 @@
 """Offline Hybrid RAG quality, timing, and context-engineering baseline observer."""
 
+import argparse
 import asyncio
 import json
 import logging
@@ -20,7 +21,7 @@ from langsmith import RunTree
 
 from app.core.config import Settings, configure_langsmith_env
 from app.infrastructure.checkpoint import checkpoint_serializer, open_checkpoint_pool
-from app.infrastructure.postgres import open_pool
+from app.infrastructure.postgres import open_pool, validate_test_target
 from app.knowledge.embedding import create_embeddings
 from app.knowledge.models import SearchQuery
 from app.knowledge.repository import KnowledgeRepository
@@ -110,12 +111,31 @@ async def observe_quality_and_timings(settings: Settings) -> dict:
     rank_samples: list[dict] = []
 
     try:
+        async with pool.connection() as conn:
+            db_name = (await (await conn.execute("SELECT current_database()")).fetchone())[0]
+            db_chunk_ids = {
+                r[0]
+                for r in await (
+                    await conn.execute("SELECT chunk_id FROM knowledge_chunks")
+                ).fetchall()
+            }
+            db_doc_count = (
+                await (await conn.execute("SELECT count(*) FROM knowledge_documents")).fetchone()
+            )[0]
+
+        all_pos_cids = {cid for m in qrels.values() for cid, grade in m.items() if grade > 0}
+        missing_pos_cids = sorted(all_pos_cids - db_chunk_ids)
+
         retriever = HybridRetriever(KnowledgeRepository(pool), emb, reranker, emb.profile.key, 30.0)
         identity = DemoIdentity("dev-user", frozenset({"knowledge:read"}))
+        unanswerable_ids = []
         for q in questions:
             qid, text = q["id"], q["text"]
-            qrel = qrels.get(qid, {})
+            raw_qrel = qrels.get(qid, {})
+            # Only evaluate positive qrels that actually exist in the target corpus.
+            qrel = {cid: g for cid, g in raw_qrel.items() if cid in db_chunk_ids}
             if not any(g > 0 for g in qrel.values()):
+                unanswerable_ids.append(qid)
                 continue
             runs.clear()
             res = await retriever.search(SearchQuery(query=text, top_k=3), identity=identity)
@@ -204,7 +224,21 @@ async def observe_quality_and_timings(settings: Settings) -> dict:
         }
 
     return {
-        "answerable_questions": len(packing_cov),
+        "boundary": {
+            "database": db_name,
+            "sample_count": len(packing_cov),
+            "statistical_basis": "isolated_test_corpus_multi_question_baseline",
+        },
+        "corpus": {
+            "database": db_name,
+            "documents_in_db": db_doc_count,
+            "chunks_in_db": len(db_chunk_ids),
+            "total_questions": len(questions),
+            "evaluated_answerable_questions": len(packing_cov),
+            "excluded_unanswerable_or_unmatched": unanswerable_ids,
+            "positive_qrel_cids_total": len(all_pos_cids),
+            "missing_positive_qrel_cids": missing_pos_cids,
+        },
         "timings_ms": {k: summarize_ms(v) for k, v in timings.items()},
         "quality": {
             stage: {k: round(statistics.mean(v), 4) for k, v in vals.items()}
@@ -376,6 +410,11 @@ async def observe_context_and_cache(settings: Settings) -> dict:
         await cp_pool.close()
 
     return {
+        "boundary": {
+            "database": settings.postgres_db,
+            "sample_count": 1,
+            "statistical_basis": "single_request_observation_not_stable_average",
+        },
         "llm_calls": llm_calls,
         "knowledge_state_sizes_bytes": state_sizes,
         "message_stats_by_type": msg_stats,
@@ -384,12 +423,32 @@ async def observe_context_and_cache(settings: Settings) -> dict:
 
 
 async def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Observe V4 RAG quality, timing, and context baselines."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("quality", "context", "all"),
+        default="quality",
+        help=(
+            "quality: 18-doc/22-query test DB baseline; "
+            "context: single-request LLM/State/KV observation; all: both"
+        ),
+    )
+    args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
     settings = Settings()
     configure_langsmith_env(settings)
-    part_a = await observe_quality_and_timings(settings)
-    part_b = await observe_context_and_cache(settings)
-    print(json.dumps({"part_a": part_a, "part_b": part_b}, ensure_ascii=False, indent=2))
+    if settings.test_database_url is None:
+        raise ValueError("AGENT_TEST_DATABASE_URL is required for isolated baseline observation")
+    validate_test_target(settings.test_database_url, settings.database_url)
+    test_settings = settings.model_copy(update={"database_url": settings.test_database_url})
+    output: dict = {}
+    if args.mode in ("quality", "all"):
+        output["quality_and_timings"] = await observe_quality_and_timings(test_settings)
+    if args.mode in ("context", "all"):
+        output["context_and_cache"] = await observe_context_and_cache(test_settings)
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 

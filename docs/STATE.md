@@ -1,5 +1,32 @@
 # 当前交接状态
 
+## V4：RAG Tracing 与观测基线验收（2026-12-10，待主 Agent / Codex 验收）
+
+已完成 V4 阶段 RAG Tracing 埋点核验（Hybrid 六阶段 + Dense-only 三阶段）、数据边界隔离修正、BGE 口径核实及 Context/KV Cache 单次基线核验（仅增观测，未修改检索算法、TopK、RRF 参数、BGE 策略、Prompt、State/Message 结构，未提交 Git）：
+
+1. **Tracing 字段与关联核验**：
+   - **Hybrid 路径**（`retrieve_knowledge` 下挂载六个直接子 Span，同一 `trace_id`、`parent_run_id == retrieve_knowledge.id`、无重复 Run、不上传完整向量/文档正文/API Key）：`query_embedding`（`embedding`，模型/维度/耗时）、`dense_search`（`retriever`，`top_k=10`/`recall_count`/`scores`/`chunk_ids`/`evidence_ids`）、`sparse_search`（`retriever`，`top_k=10`/`recall_count`/`bm25_scores`/`chunk_ids`/`evidence_ids`/`index_watermark`）、`rrf_fusion`（`chain`，`dense_chunk_ids`/`sparse_chunk_ids`/`overlap_count`/`dense_only_count`/`sparse_only_count`/`fused_count`/`ranked_results`）、`bge_reranker`（`chain`，`scored_candidate_count`/`rerank_window_size=3`/`raw_scores`/`before_chunk_ids`/`after_chunk_ids`/`reordered`）、`context_packing`（`chain`，`input_candidate_count`/`final_evidence_count`/`context_tokens`/`token_budget=2400`/`truncated`/`selected_chunk_ids`）；父 Run `retrieve_knowledge` 写入 `metadata.rag_summary`。
+   - **Dense-only 路径**（`VectorRetriever.search` + `KnowledgeRepository.search`）：已补齐 `dense_search`（`top_k=5`）与 `context_packing`（与 Hybrid 同字段口径），连同 `query_embedding` 与 `retrieve_knowledge` `rag_summary` 形成三阶段观测；不创建无意义的 `sparse_search`/`rrf_fusion`/`bge_reranker` Span。
+2. **BGE 评分与耗时口径核实**：
+   - `scored_candidate_count` 为实际送入 `BGEReranker.score` 的融合候选数（最多 10）；`rerank_window_size = min(3, len(candidates))`（`local_rerank_order` 仅重排前 3 位）；`reordered` 判定 `list(order) != list(range(len(candidates)))`（前 3 窗口任意换位即记为 True，18 份语料中 12/22 题触发）。
+   - `bge_reranker` Span 计时在 `BGEReranker.initialize()` 之后统计，包含分词、CPU 推理及 `local_rerank_order` 后处理，**不含模型权重加载**（首题 4172.36 ms 含首次推理预热）；`1664.64 ms` 为 `agent_demo_test` 18 份语料后 21 题（Run 2..22，每题最多评分 10 条候选）的稳态均值（中位数 1673.25 ms）。
+3. **检索质量与性能基线（隔离测试库 `agent_demo_test`，完整 18 份 V2-01 语料，样本量 22 题）**：
+   - 语料核对：`documents=18`、`chunks=18`、`positive_qrel_cids_total=18`、`missing_positive_qrel_cids=[]`（100% 匹配）；24 题中排除无正例题 `Q21`、`Q24`，有效评估 22 题。
+   - **性能基线（22 题，`cold_first_ms` / `warm_mean_ms`）**：`query_embedding` 1859.54 / 292.35 ms；`dense_search` 12.77 / 5.43 ms；`sparse_search` 13.04 / 6.20 ms；`rrf_fusion` 0.89 / 0.67 ms；`bge_reranker` 4172.36 / **1664.64 ms**；`context_packing` 2.08 / 2.34 ms。
+   - **质量对比（22 题同口径均值）**：
+     - Dense：`Recall@3=0.6702`、`NDCG@3=0.8731`、`Recall@10=0.9189`、`NDCG@10=0.8812`
+     - Sparse：`Recall@3=0.4778`、`NDCG@3=0.7631`、`Recall@10=0.7712`、`NDCG@10=0.7966`（`sparse_unique_positive_questions=0`）
+     - RRF：`Recall@3=0.6665`、`NDCG@3=0.9332`（+0.0601）、`Recall@10=0.9189`、`NDCG@10=0.9383`
+     - BGE（Top3）：`Recall@3=0.6665`、`NDCG@3=0.9516`（+0.0184，12/22 题重排）、`Recall@10=0.9189`、`NDCG@10=0.9573`
+     - Context Packing：`Evidence Coverage@3=0.6665`、`truncated_count=0`
+4. **Token、State 与 KV Cache 观测（正式库 `agent_demo`，单次请求样本 `sample_count=1`，非稳态均值）**：
+   - 观测请求：`POST /agent/chat`（`"聊天可以直接批准退款吗？"`，仅作单轮现象观测，不与 `agent_demo_test` 22 题统计混合）。
+   - LLM 调用：`supervisor` 862 in / 124 out / 74.25% cache hit；`select_retrieval_tool` 466 in / 77 out / 54.94% hit；`assess_evidence` **5,751 in / 213 out / 28.93% hit**；`draft_answer` **5,548 in / 230 out / 27.69% hit**。
+   - `KnowledgeState` 序列化：`call_records` 15,656 B、`messages` 14,058 B（含 11,141 B `ToolMessage` 正文）、`retrieval_observation` 11,066 B（`evidence` 2,700 B + `context` 2,611 B + `candidates` 2,711 B），单任务 4 份冗余存储。
+   - 工具边界：`scripts/observe_rag_baseline.py` 已拆分 `--mode quality`（默认，`agent_demo_test` 22 题）与 `--mode context`（单次请求观测并显式标注 `sample_count=1`）。
+5. **已知限制**：`LANGSMITH_API_KEY` 为 Tracing-only Key 无法 SDK 回查云端渲染；Context/KV Cache 目前仅单次样本观测；`BGEReranker` 仅评估了默认 `window=3` 策略，未做动态跳过对照。
+6. **后续待办（不越界实施）**：V5 评估 BGE 推理耗时（~1.66 s）与收益权衡及重排触发策略；V6 治理 `assess_evidence`/`draft_answer` 重复证据注入与 State 存储膨胀；V7 优化稳定前缀以提升 KV Cache 命中率。
+
 ## Hybrid RAG Tracing 与 Context Engineering 基线采集（2026-12-10）
 
 已完成 Hybrid RAG 六阶段 LangSmith 手动埋点（`query_embedding`、`dense_search`、`sparse_search`、`rrf_fusion`、`bge_reranker`、`context_packing`，全部挂载于 `retrieve_knowledge` 下，同一 `trace_id`，无重复 Run、无正文/完整向量上传）、轻量级检索质量观测及 Context/KV Cache 基线采集（仅增可观测性，未改检索策略与返回协议）：
