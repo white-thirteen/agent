@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import Sequence
 from time import perf_counter
 
+from langsmith import trace
+
 from app.knowledge.chunking import token_count
 from app.knowledge.fusion import fuse
 from app.knowledge.models import (
@@ -127,43 +129,84 @@ class HybridRetriever:
             async with asyncio.timeout(self.timeout):
                 found = await self.candidate_retriever.search(query, identity=identity)
                 candidates = found.candidates
-                scores = (
-                    await self.reranker.score(query.query, [c.evidence for c in candidates])
-                    if candidates
-                    else []
-                )
-                order = local_rerank_order(
-                    scores,
-                    [
-                        (
-                            c.scores.document_id,
-                            c.scores.document_version,
-                            c.scores.chunk_id,
-                            c.scores.content_hash,
-                        )
-                        for c in candidates
-                    ],
-                )
-                selected = []
-                context = "[]"
-                truncated = False
-                diagnostics = []
-                for index in order:
-                    candidate, score = candidates[index], scores[index]
-                    diagnostics.append(
-                        candidate.scores.model_copy(update={"reranker_score": score})
+                from app.knowledge.reranker import BGE_REVISION
+
+                with trace(
+                    "bge_reranker",
+                    run_type="chain",
+                    inputs={
+                        "model": "BAAI/bge-reranker-base",
+                        "revision": BGE_REVISION,
+                        "rerank_order_policy": "rrf-top3-bge-local-v1",
+                        "scored_candidate_count": len(candidates),
+                        "rerank_window_size": min(3, len(candidates)),
+                        "before_chunk_ids": [c.scores.chunk_id for c in candidates],
+                    },
+                ) as rerank_run:
+                    scores = (
+                        await self.reranker.score(query.query, [c.evidence for c in candidates])
+                        if candidates
+                        else []
                     )
-                    if len(selected) >= query.top_k:
-                        continue
-                    evidence = candidate.evidence.model_copy(update={"retrieval_score": score})
-                    packed = canonical([item.model_dump() for item in [*selected, evidence]])
-                    if token_count(packed) > 2400 or len(packed.encode("utf-8")) > 24 * 1024:
-                        truncated = True
-                        continue
-                    selected.append(evidence)
-                    context = packed
-                if candidates and not selected:
-                    raise KnowledgeError("retrieval_context_budget_exceeded")
+                    order = local_rerank_order(
+                        scores,
+                        [
+                            (
+                                c.scores.document_id,
+                                c.scores.document_version,
+                                c.scores.chunk_id,
+                                c.scores.content_hash,
+                            )
+                            for c in candidates
+                        ],
+                    )
+                    rerank_run.end(
+                        outputs={
+                            "raw_scores": list(scores),
+                            "after_chunk_ids": [candidates[i].scores.chunk_id for i in order],
+                            "reordered": list(order) != list(range(len(candidates))),
+                        }
+                    )
+                with trace(
+                    "context_packing",
+                    run_type="chain",
+                    inputs={
+                        "input_candidate_count": len(candidates),
+                        "requested_top_k": query.top_k,
+                        "token_budget": 2400,
+                        "byte_budget": 24 * 1024,
+                    },
+                ) as pack_run:
+                    selected = []
+                    context = "[]"
+                    truncated = False
+                    diagnostics = []
+                    for index in order:
+                        candidate, score = candidates[index], scores[index]
+                        diagnostics.append(
+                            candidate.scores.model_copy(update={"reranker_score": score})
+                        )
+                        if len(selected) >= query.top_k:
+                            continue
+                        evidence = candidate.evidence.model_copy(update={"retrieval_score": score})
+                        packed = canonical([item.model_dump() for item in [*selected, evidence]])
+                        if token_count(packed) > 2400 or len(packed.encode("utf-8")) > 24 * 1024:
+                            truncated = True
+                            continue
+                        selected.append(evidence)
+                        context = packed
+                    if candidates and not selected:
+                        raise KnowledgeError("retrieval_context_budget_exceeded")
+                    packed_tokens = token_count(context)
+                    pack_run.end(
+                        outputs={
+                            "final_evidence_count": len(selected),
+                            "context_tokens": packed_tokens,
+                            "token_budget": 2400,
+                            "truncated": truncated,
+                            "selected_chunk_ids": [item.chunk_id for item in selected],
+                        }
+                    )
                 return HybridSearchResult(
                     contract_version=2,
                     mode="hybrid",
@@ -175,7 +218,7 @@ class HybridRetriever:
                     evidence=tuple(selected),
                     embedding_profile=self.profile,
                     query_fingerprint=digest(query.query),
-                    context_tokens=token_count(context),
+                    context_tokens=packed_tokens,
                     truncated=truncated,
                     embedding_request_attempts=1,
                     candidate_count=len(candidates),

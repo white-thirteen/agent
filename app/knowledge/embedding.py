@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
 from langchain_core.embeddings import Embeddings
+from langsmith import traceable
+from langsmith.run_helpers import get_current_run_tree
 
 from app.core.config import Settings
 from app.knowledge.cpu_capacity import cpu_capacity
@@ -164,7 +166,26 @@ class QwenLocalEmbeddings(Embeddings):
     async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
         return await self._async_call(self._encode, texts, False)
 
+    @traceable(
+        name="query_embedding",
+        run_type="embedding",
+        process_inputs=lambda inputs: {
+            "input_count": 1,
+            "query_length": len(inputs.get("text", "")),
+        },
+        process_outputs=lambda output: (
+            {"dimensions": len(output), "status": "ok"} if output is not None else {}
+        ),
+    )
     async def aembed_query(self, text: str) -> list[float]:
+        if (rt := get_current_run_tree()) and self.profile is not None:
+            rt.metadata.update(
+                {
+                    "model": self.profile.model,
+                    "provider": self.profile.provider,
+                    "dimensions": self.profile.dimensions,
+                }
+            )
         return (await self._async_call(self._encode, [text], True))[0]
 
     async def aclose(self):

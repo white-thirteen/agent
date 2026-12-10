@@ -3,6 +3,7 @@
 import asyncio
 
 import psycopg
+from langsmith import traceable
 from psycopg.rows import dict_row
 from psycopg_pool import PoolClosed, PoolTimeout
 
@@ -227,48 +228,133 @@ class KnowledgeRepository:
                         )
                         if (await cursor.fetchone())["exists"]:
                             raise KnowledgeError("embedding_profile_mismatch")
-                        await cursor.execute(
-                            "SELECT "
-                            + fields
-                            + "1-(c.embedding <=> %s::vector) AS retrieval_score"
-                            + source
-                            + "ORDER BY c.embedding <=> %s::vector,"
-                            + tie
-                            + " LIMIT 10",
-                            (str(vector), profile, domain, domain, str(vector)),
+                        dense_chunks = await self._fetch_dense_candidates(
+                            cursor,
+                            fields=fields,
+                            source=source,
+                            tie=tie,
+                            vector=vector,
+                            profile=profile,
+                            domain=domain,
                         )
-                        dense = await cursor.fetchall()
-                        await cursor.execute(
-                            "SELECT "
-                            + fields
-                            + "c.search_text <@> to_bm25query(%s,%s) AS retrieval_score"
-                            + source
-                            + "AND c.search_text <@> to_bm25query(%s,%s) < 0 "
-                            + "ORDER BY retrieval_score,"
-                            + tie
-                            + " LIMIT 10",
-                            (
-                                query,
-                                "public." + INDEX_NAME,
-                                profile,
-                                domain,
-                                domain,
-                                query,
-                                "public." + INDEX_NAME,
-                            ),
+                        sparse_chunks = await self._fetch_sparse_candidates(
+                            cursor,
+                            fields=fields,
+                            source=source,
+                            tie=tie,
+                            query=query,
+                            profile=profile,
+                            domain=domain,
+                            watermark=watermark,
                         )
-                        sparse = await cursor.fetchall()
 
-            def convert(rows):
-                return tuple(
-                    EvidenceChunk(evidence_id=digest(row["chunk_id"]), **row) for row in rows
-                )
-
-            return watermark, convert(dense), convert(sparse)
+            return watermark, dense_chunks, sparse_chunks
         except (TimeoutError, PoolTimeout, psycopg.errors.QueryCanceled):
             raise KnowledgeError("retrieval_timeout") from None
         except (psycopg.Error, PoolClosed):
             raise KnowledgeError("knowledge_index_unavailable") from None
+
+    @staticmethod
+    def _convert_rows(rows) -> tuple[EvidenceChunk, ...]:
+        return tuple(EvidenceChunk(evidence_id=digest(row["chunk_id"]), **row) for row in rows)
+
+    @traceable(
+        name="dense_search",
+        run_type="retriever",
+        process_inputs=lambda inputs: {
+            "top_k": 10,
+            "embedding_profile": inputs.get("profile"),
+            "domain": inputs.get("domain"),
+        },
+        process_outputs=lambda output: (
+            {
+                "top_k": 10,
+                "recall_count": len(output),
+                "scores": [item.retrieval_score for item in output],
+                "chunk_ids": [item.chunk_id for item in output],
+                "evidence_ids": [item.evidence_id for item in output],
+            }
+            if output is not None
+            else {}
+        ),
+    )
+    async def _fetch_dense_candidates(
+        self,
+        cursor,
+        *,
+        fields: str,
+        source: str,
+        tie: str,
+        vector,
+        profile: str,
+        domain: str | None,
+    ) -> tuple[EvidenceChunk, ...]:
+        await cursor.execute(
+            "SELECT "
+            + fields
+            + "1-(c.embedding <=> %s::vector) AS retrieval_score"
+            + source
+            + "ORDER BY c.embedding <=> %s::vector,"
+            + tie
+            + " LIMIT 10",
+            (str(vector), profile, domain, domain, str(vector)),
+        )
+        return self._convert_rows(await cursor.fetchall())
+
+    @traceable(
+        name="sparse_search",
+        run_type="retriever",
+        process_inputs=lambda inputs: {
+            "top_k": 10,
+            "query_length": len(inputs.get("query") or ""),
+            "domain": inputs.get("domain"),
+            "sparse_ready": True,
+            "index_watermark": inputs.get("watermark"),
+        },
+        process_outputs=lambda output: (
+            {
+                "top_k": 10,
+                "recall_count": len(output),
+                "bm25_scores": [item.retrieval_score for item in output],
+                "chunk_ids": [item.chunk_id for item in output],
+                "evidence_ids": [item.evidence_id for item in output],
+            }
+            if output is not None
+            else {}
+        ),
+    )
+    async def _fetch_sparse_candidates(
+        self,
+        cursor,
+        *,
+        fields: str,
+        source: str,
+        tie: str,
+        query: str,
+        profile: str,
+        domain: str | None,
+        watermark: int,
+    ) -> tuple[EvidenceChunk, ...]:
+        await cursor.execute(
+            "SELECT "
+            + fields
+            + "c.search_text <@> to_bm25query(%s,%s) AS retrieval_score"
+            + source
+            + "AND c.search_text <@> to_bm25query(%s,%s) < 0 "
+            + "ORDER BY retrieval_score,"
+            + tie
+            + " LIMIT 10",
+            (
+                query,
+                "public." + INDEX_NAME,
+                profile,
+                domain,
+                domain,
+                query,
+                "public." + INDEX_NAME,
+            ),
+        )
+        return self._convert_rows(await cursor.fetchall())
 
     async def validate_evidence(self, refs):
         invalid = []

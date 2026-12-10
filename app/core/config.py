@@ -1,9 +1,11 @@
 """Environment settings, with secrets excluded from normal representations."""
 
+import os
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -151,3 +153,18 @@ class Settings(BaseSettings):
             and self.model_api_key
             and self.model_api_key.get_secret_value().strip()
         )
+
+
+def configure_langsmith_env(settings: Settings, *, env_file: Path | str | None = None) -> None:
+    """Export LANGSMITH_*/LANGCHAIN_* from .env into os.environ outside test mode."""
+    if settings.app_env == "test":
+        return
+    target = env_file if env_file is not None else settings.model_config.get("env_file")
+    if not target:
+        return
+    env_path = Path(target)
+    if not env_path.is_file():
+        return
+    for key, value in dotenv_values(env_path).items():
+        if value is not None and (key.startswith("LANGSMITH_") or key.startswith("LANGCHAIN_")):
+            os.environ.setdefault(key, value)

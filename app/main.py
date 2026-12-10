@@ -10,7 +10,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from app.agents.types import AgentType
 from app.api.dependencies import resolve_demo_identity
 from app.api.routes import agent, approvals, preferences, workflows
-from app.core.config import Settings
+from app.core.config import Settings, configure_langsmith_env
 from app.core.errors import PublicError
 from app.core.logging import configure_logging
 from app.domain.orders import MockOrderService, OrderRepository
@@ -54,6 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         configure_logging(settings.log_level)
+        configure_langsmith_env(settings)
         async with AsyncExitStack() as resources:
             pool = None
             application.state.database_status = "not_configured"

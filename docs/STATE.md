@@ -1,5 +1,41 @@
 # 当前交接状态
 
+## Hybrid RAG Tracing 与 Context Engineering 基线采集（2026-12-10）
+
+已完成 Hybrid RAG 六阶段 LangSmith 手动埋点（`query_embedding`、`dense_search`、`sparse_search`、`rrf_fusion`、`bge_reranker`、`context_packing`，全部挂载于 `retrieve_knowledge` 下，同一 `trace_id`，无重复 Run、无正文/完整向量上传）、轻量级检索质量观测及 Context/KV Cache 基线采集（仅增可观测性，未改检索策略与返回协议）：
+
+1. **核心成果与基线脚本**：
+   - LangSmith 接入：`configure_langsmith_env` 在非 `test` 环境导出 `LANGSMITH_*`/`LANGCHAIN_*`（`tests/test_langsmith_smoke.py` 覆盖测试隔离与 `@traceable` 上报）；`fuse()` 与 `retrieve_knowledge` 补充重合/独有计数及 `rag_summary`。
+   - 基线脚本 `scripts/observe_rag_baseline.py`（复用 `fixture.json` 22 个有正例问题与 `agent_demo`）：稳态耗时 `query_embedding` 269.53 ms、`dense_search` 4.31 ms、`sparse_search` 3.73 ms、`rrf_fusion` 0.51 ms、`bge_reranker` 1094.01 ms、`context_packing` 2.22 ms；`Dense NDCG@3=0.8548`、`RRF=0.8337`、`BGE=0.8285`、`Evidence Coverage@3=0.4248`（`truncated=0`）。
+   - Context/KV Cache 基线（单轮 Knowledge QA）：`assess_evidence` 输入 5,751 tokens（KV Cache 命中率 28.93%）、`draft_answer` 输入 5,548 tokens（命中率 27.69%）；`KnowledgeState` 中 `call_records`（15,656 B）、`messages`（14,058 B，含 11,141 B `ToolMessage` 正文）与 `retrieval_observation`（11,066 B）存在 4 份证据冗余。
+2. **已知限制**：`LANGSMITH_API_KEY` 为 Tracing-only Key，无法通过 SDK 回查云端渲染树；`agent_demo` 仅导入 6 份主文档，绝对 Recall@10 为 `0.4475`；Dense-only（`VectorRetriever`）未加 `context_packing` 埋点；Codex 独立复核仍待在 Codex Desktop 中完成。
+3. **后续优化方向（本轮未实施）**：剔除 `assess_evidence`/`draft_answer` 中冗余 `ToolMessage` 并稳定前缀以提升 KV Cache 命中率；精简 `ToolMessage`/`call_records` 存储冗余；评估 BGE Reranker 按需触发以降低 ~1.09 s CPU 延迟。
+
+## 正式环境 V2 RAG 恢复与端到端验证（2026-12-09，待 Codex 独立复核）
+
+按用户授权复用已有 V2 RAG 资产完成正式环境切换（未重编镜像、未下载模型、未重迁 Schema、未删旧卷）：
+
+1. **切换前备份与兼容核查**：备份 V11 `agent_demo`（`/home/white7/agent-db-backups/pre-v2rag-switch-20261209/agent_demo_v11.dump`，SHA256 `3e368a8258010ab59e03e7292ddf887e60c8758754c8ec62aa8d99958bc98894`，113 项）、`compose.yaml.bak`（SHA256 `2ad05e92da4ef01faf554601cb50ee300f48109cf218db324ee4cabd0403d350`）及本机 `.env`（`D:/AI/backups/agent-project/env.pre-v2rag-20261209.bak`）。核对新旧镜像均为 PG `17.12-1.pgdg12+1`、`PGDATA=/var/lib/postgresql/data`、`uid=999(postgres)`。
+2. **容器与扩展**：正式 Compose 切换为 `v201pt-candidate:1.5.1-vector2`（`shared_preload_libraries=pg_textsearch`），沿用原卷 `pg1712-final-data-6595e98667c4`、原网络与 `192.168.150.101:5432`。双库均已启用 `pg_textsearch 1.5.1`、`zhparser 2.4`、`vector 0.8.7`、`plpgsql 1.0` 及 `public.chinese (PARSER = zhparser)`，并将 `knowledge_documents` / `knowledge_chunks` 归属对齐 `agent_app` / `agent_test`。
+3. **知识导入与 Hybrid 激活**：`.env` 开启 `AGENT_EMBEDDING_ENABLED=true`、`AGENT_KNOWLEDGE_RETRIEVAL_MODE=hybrid`；补充 `tiktoken` (`cl100k_base`) 本地缓存后完成 `data/knowledge/manifest.json` 6 份文档导入（6 批 embedding）及 Sparse BM25 索引激活（`watermark=8`）。
+4. **FastAPI 与 LangSmith 端到端验证**：
+   - `GET /health`：`agent_ready=True`、`database_status="ready"`、`embedding_status="ready"`、`knowledge_ready=True`、`knowledge_status="ready"`、`checkpoint_status="ready"`、`store_status="ready"`。
+   - 订单查询（`demo-order-a-001`）：`completed`（`128.50 CNY`）。
+   - 知识问答（Hybrid：Dense + BM25 + RRF + Top3 局部 BGE 重排）：`“模拟退款需要人工审批吗？”` 曾出现 1 次模型 `citation_invalid`（已记录不隐瞒）；`“聊天可以直接批准退款吗？”` 成功 `completed` 并返回 3 条已核验来源（`approval-wait`、`refund-entry`、`refund-safety`）。
+   - LangSmith 自动 Tracing（`Agent ID=agent`、`Environment=LOCAL`）：`wait_for_all_tracers()` 无报错完成。**待 Codex 独立复核。**
+
+## 正式/测试库 V6→V11 迁移与 LangSmith Tracing 验证（2026-12-09，待 Codex 独立复核）
+
+按用户授权方案 A 完成数据库网络恢复与 Schema V6→V11 迁移（未重建容器/卷，保留 PG 17.12 与已有 5 条演示订单，不涉及 Git 提交/推送）：
+
+1. **容器网络恢复**：虚拟机异常重启后 `agent-engine-demo-db-postgres-1` 脱离 `agent-engine-demo-db_default`，已重连（`172.19.0.2`）并重启恢复 `192.168.150.101:5432->5432/tcp` 监听。
+2. **双库备份与迁移**：
+   - 备份目录 `/home/white7/agent-db-backups/pre-v6-to-v11-20261209/`：`agent_demo_v6.dump`（`pg_restore --list` 79 项，SHA256 `ef220dedc0f0af312ea0ec2fd54619484b010c951ab3fb94d0ad00ac7a8bf909`）与 `agent_demo_test_v6.dump`（79 项，SHA256 `a2f1ca09b7872213e51f86bfc2f9d9f19b28e268ee94b01ca6accc1bbebda091`）。
+   - 因 `knowledge_chunks` 归属 `agent_bootstrap`，先以 `agent_bootstrap` 执行 `007_knowledge_sparse.sql` 并设置 `knowledge_index_state` 归属为对应业务角色（`agent_test` / `agent_app`），随后通过 `scripts.migrate` 完成 `008`～`011`；双库 `schema_migrations` 均为 `1..11`，`agent_demo` 原 5 条订单完整保留。
+   - 测试库 `test_order_postgres.py`、`test_postgres.py` 4 passed；面向 `127.0.0.1:56431` 隧道的专用隔离用例因目标地址差异未通过。
+3. **BM25 与运行态**：正式库仅含 `plpgsql 1.0`、`vector 0.8.7`，未安装 `pg_textsearch`/`zhparser`；当前配置 `knowledge_retrieval_mode=dense`、`embedding_enabled=false`。若切换 `hybrid`，`app/knowledge/sparse.py` 会显式拒绝（`sparse_index_unavailable`），不存在静默降级。
+4. **FastAPI 与 LangSmith 验证**：`GET /health` 返回 `agent_ready=true`、`database_status=ready`、`checkpoint_status=ready`、`store_status=ready`；`POST /agent/chat` 真实订单查询（`demo-order-a-001`）返回 `completed`；知识问答因 `embedding_enabled=false` 显式返回 `capability_unavailable`；LangSmith 目的地址 `(None, {'kind': 'AGENT', 'id': 'agent', 'environment': 'LOCAL'})`，`wait_for_all_tracers()` 无报错完成。**待 Codex 独立复核与验收。**
+
 ## 全项目联调及合并授权（2026-11-20）
 
 当前V2基线完整回归322 passed/0 failed/0 skipped，真实TCP订单/隔离/知识/跨进程退款恢复、偏好控制、Context维护及SSE断流场景完成。两项发现保留：IT-001能力介绍输入曾路由失败、根因未确定；IT-002订单确定性中文展示限制。用户明确“记录即可，无需现在修复”，并授权V2分支合入main；见[联调报告](integration/2026-11-20/report.md)和[处理决定](integration/2026-11-20/issue-disposition.md)。本次不修复业务代码，不将两项发现标为已解决，合并与远端状态以实际Git回执为准。

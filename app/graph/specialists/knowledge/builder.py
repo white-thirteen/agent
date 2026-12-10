@@ -7,6 +7,7 @@ from uuid import NAMESPACE_URL, uuid5
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
+from langsmith.run_helpers import get_current_run_tree
 from pydantic import Field, ValidationError, field_validator
 
 from app.agents.types import AgentType, TaskType
@@ -429,6 +430,16 @@ def build_knowledge_graph(
                 return {**updates, **failed("tool_result_invalid")}
         except ValidationError:
             return {**updates, **failed("tool_result_invalid")}
+        if rt := get_current_run_tree():
+            rt.metadata["rag_summary"] = {
+                "mode": mode,
+                "candidate_count": observation.candidate_count,
+                "final_evidence_count": len(observation.evidence),
+                "context_tokens": observation.context_tokens,
+                "truncated": observation.truncated,
+                "selected_chunk_ids": [e.chunk_id for e in observation.evidence],
+                **({"index_watermark": observation.index_watermark} if mode == "hybrid" else {}),
+            }
         return {**updates, "retrieval_observation": observation.model_dump(mode="json")}
 
     async def assess_evidence(state: KnowledgeState, runtime: Runtime[RunExecutionContext]):
