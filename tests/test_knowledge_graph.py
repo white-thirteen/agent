@@ -193,7 +193,8 @@ async def test_generated_answer_real_ids_pairing_and_node_replay():
     assert provider.schemas[0][0]["function"]["name"] == "search_knowledge"
     tool_messages = [m for m in state["messages"] if isinstance(m, ToolMessage)]
     assert [m.tool_call_id for m in tool_messages] == ["search-1"]
-    assert any(isinstance(m, ToolMessage) for m in provider.messages[1])
+    assert not any(isinstance(m, ToolMessage) for m in provider.messages[1])
+    assert not any(isinstance(m, ToolMessage) for m in provider.messages[2])
     assert set(graph.nodes) - {"__start__"} == {
         "check_request",
         "prepare_query",

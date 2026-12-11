@@ -99,14 +99,8 @@ async def test_hybrid_governed_graph_replay_and_fresh_source_validation():
     old["search-1"] = {**old["search-1"], "tool_version": "1"}
     with pytest.raises(GraphProtocolError):
         await node({**state, "call_records": old}, SimpleNamespace(context=live))
-    bad = dict(state["call_records"])
-    record = dict(bad["search-1"])
-    record["result"] = {
-        **record["result"],
-        "data": {**record["result"]["data"], "retrieval_profile": "other"},
-    }
-    bad["search-1"] = record
-    assert (await node({**state, "call_records": bad}, SimpleNamespace(context=live)))[
+    bad_obs = {**state["retrieval_observation"], "retrieval_profile": "other"}
+    assert (await node({**state, "retrieval_observation": bad_obs}, SimpleNamespace(context=live)))[
         "error_code"
     ] == "tool_result_invalid"
     retriever.changed = True

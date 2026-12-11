@@ -31,13 +31,13 @@ async def execute_tool_calls(calls, *, executor, context):
     return await executor.execute_batch(calls, context=context)
 
 
-def to_tool_message(result, *, task_id: str) -> ToolMessage:
+def to_tool_message(result, *, task_id: str, data_override: dict | None = None) -> ToolMessage:
     content = json.dumps(
         {
             "status": result.status,
             "code": result.code,
             "message": result.message,
-            "data": result.data,
+            "data": result.data if data_override is None else data_override,
         },
         ensure_ascii=False,
         allow_nan=False,

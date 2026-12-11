@@ -145,16 +145,10 @@ async def test_old_profile_is_rejected_by_graph_replay():
         messages=[HumanMessage(content=QUESTION)],
     )
     state = await graph.ainvoke(create_specialist_state(request, scope=live.scope), context=live)
-    records = dict(state["call_records"])
-    record = dict(records["search-1"])
     from app.knowledge.models import canonical
 
-    record["result"] = {
-        **record["result"],
-        "data": {**record["result"]["data"], "retrieval_profile": canonical(old_profile)},
-    }
-    records["search-1"] = record
+    bad_obs = {**state["retrieval_observation"], "retrieval_profile": canonical(old_profile)}
     node = graph.nodes["retrieve_knowledge"].node.steps[0].afunc
-    result = await node({**state, "call_records": records}, SimpleNamespace(context=live))
+    result = await node({**state, "retrieval_observation": bad_obs}, SimpleNamespace(context=live))
     assert result["error_code"] == "tool_result_invalid"
     assert retriever.searches == 1

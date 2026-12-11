@@ -1,5 +1,31 @@
 # 当前交接状态
 
+## V6：Context & State Governance（2026-12-11，已通过 Codex 独立复审 PASS 与全量回归）
+
+针对 Knowledge Agent 完成 State / Message 隔离、ToolResult 分流、节点专用 `KnowledgeContextBuilder` 及 Codex 独立 QA 发现的全部 P2 阻断缺陷修复（未改动 V5 RAG 检索算法或 V7 KV Cache，未修改正式库 `agent_demo`，未提交或推送 Git）：
+
+1. **核心修改与文件**：
+   - [app/tools/messages.py](app/tools/messages.py)：`to_tool_message` 新增可选 `data_override`，仅对 `search_knowledge` 成功结果写入轻量回执，小工具保持原完整返回。
+   - [app/graph/specialists/knowledge/context_builder.py](app/graph/specialists/knowledge/context_builder.py)（新建）：`compact_rag_tool_receipt`、`slim_rag_call_record`、`serialize_call_record`、`restore_call_result` 与无状态 `KnowledgeContextBuilder`（`build_select_tool_messages`、`build_assess_evidence_messages`、`build_draft_answer_messages`、`build_response_payload`）。
+   - [app/graph/specialists/knowledge/builder.py](app/graph/specialists/knowledge/builder.py)：`KnowledgeState` 新增 `retrieval_observation_ref`；`execute_call` 强制单 Knowledge Task 最多一次成功 RAG 检索不变量，并通过 `restore_call_result` 校验 `call_id` + `execution_id` 绑定；`build_knowledge_graph` 支持可选 `checkpointer` 注入；三个模型节点统一经 `KnowledgeContextBuilder` 构建最小必要消息（`select_retrieval_tool` 不再展开 `*state["messages"]`）。
+   - [tests/test_knowledge_graph.py](tests/test_knowledge_graph.py)、[tests/test_v6_context_governance.py](tests/test_v6_context_governance.py)（新建）、[tests/test_v6_checkpoint_postgres.py](tests/test_v6_checkpoint_postgres.py)（新建）。
+2. **State / Message 与模型输入最终契约**：
+   - `retrieval_observation` 为完整 RAG 结果唯一权威来源；`retrieval_observation_ref` 记录来源 `{call_id, execution_id}`；`call_records` 对成功 `search_knowledge` 仅留元数据 + `result_ref: {state_field, call_id, execution_id}`（`result.data={}`），`ToolMessage` 仅留简短回执并保持 `AIMessage.tool_calls` ↔ `ToolMessage.tool_call_id` 完整配对。
+   - `select_retrieval_tool` / `assess_evidence` / `generate_answer` 仅构造节点专用 `[SystemMessage, HumanMessage]` 传入通用 `ModelGateway`；跨轮公共历史由 `ModelGateway._build_input` 通过 `context.history` 注入，最终送入模型的消息不含 `ToolMessage` 与重复 Evidence。
+3. **Checkpoint 恢复与多轮 Task 隔离规则**：
+   - **安全恢复（不重查 RAG）**：`retrieve_knowledge` 已将 `call_records` + `retrieval_observation` + `retrieval_observation_ref` 持久化至 `AsyncPostgresSaver` 后中断/重启，或旧版 Checkpoint 含完整 `call_records.result.data` 且无 `result_ref`。
+   - **必须重执行**：工具执行前失败，或工具内存执行成功但节点/Checkpoint 提交前崩溃（`call_records` 未落库）。
+   - **不一致拒绝恢复**：`result_ref` 与 `retrieval_observation_ref` 不匹配、混合记录（同时含 `result_ref` 与非空 `data` 或显式 `result_ref=None`）、缺失 `observation`、缺失 `result_ref` 且 `data` 为空、非字符串/空 `call_id`/`execution_id`，或同 Task 存在两条不同 `call_id` 的成功 RAG 记录，均抛出 `GraphProtocolError`。
+   - **独立 QA 复审**：Codex 只读独立 QA（`codex-cli 0.175.0`，`gpt-6.1-terra` / `high` / `-s read-only`）最终复审 **PASS**（全部 P2 阻断项关闭）；对应适配 [tests/test_hybrid_task131.py](tests/test_hybrid_task131.py) 与 [tests/test_task132_local_rerank.py](tests/test_task132_local_rerank.py) 篡改权威 `retrieval_observation` 的测试。
+   - **多轮隔离**：新 Task 在 `check_request` 清空 `retrieval_observation`/`retrieval_observation_ref`/`evidence_assessment`，仅通过 `context.history` 继承必要公共对话历史（支持跨轮指代如“它的审批条件是什么？”），不继承旧 Evidence 或旧 Assessment。
+4. **V5 vs V6 同条件量化对照（`agent_demo_test` 18 份语料，相同问题 `"聊天可以直接批准退款吗？"`，V5 `9b47b9f` vs V6 当前代码）**：
+   - State 体积：`messages` `15,989 B → 2,236 B`（**-86.0%**）；`ToolMessage` 正文 `12,944 B → 557 B`（**-95.7%**）；`call_records` `17,458 B → 3,880 B`（**-77.8%**）；`retrieval_observation` `12,869 B → 12,870 B`（+ `retrieval_observation_ref` `103 B`，同一 3 条 Evidence 权威保留）。
+   - Input Tokens：`supervisor` `862 → 862`；`select_retrieval_tool` `466 → 452`（-3.0%）；`assess_evidence` `6,561 → 1,356`（**-79.3%**）；`draft_answer` `6,342 → 821`（**-87.1%**）；**总 Input Tokens `14,231 → 3,491`（-75.5%）**。
+5. **测试与技术债务**：
+   - Ruff（6 个 V6 Python 文件）：`6 files already formatted`，`All checks passed!`。
+   - 回归测试（Knowledge / Order / Refund / Tool / V6 单测 + 真实 PostgreSQL `AsyncPostgresSaver` Checkpoint 恢复与多轮测试）：`96 passed, 1 warning`。
+   - 保留技术债务：`prepare_query_core` 跨轮强指代（如“它”）的检索词改写留待独立 Query Rewrite 规划；全仓 515 项历史 Ruff 问题继续作为历史技术债务保留不越界修改。
+
 ## V5：RAG 检索性能与质量优化（2026-12-10，待主 Agent / Codex 验收）
 
 在保留 V4 六阶段 LangSmith Tracing 字段与隔离测试库 `agent_demo_test`（18 份语料、22 个有效问题）同口径评测条件下，按“BGE Reranker → Query Embedding → Dense/Sparse/RRF”顺序完成 V5 逐项优化与对照验证（未改 V6 State/Message 或 V7 KV Cache，未提交 Git）：
