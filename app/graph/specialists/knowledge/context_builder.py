@@ -4,8 +4,8 @@ from dataclasses import asdict
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
+from app.context.profiles import NodePromptProfile
 from app.graph.contracts import GraphProtocolError
-from app.graph.specialists.preferences import preference_instructions
 from app.knowledge.models import canonical
 from app.runtime.models import RunUsage
 from app.tools.models import ToolExecutionResult
@@ -91,9 +91,17 @@ class KnowledgeContextBuilder:
     """Builds node-specific LLM message lists without mutating state or checkpoint."""
 
     @staticmethod
-    def build_select_tool_messages(state: dict, instructions: str) -> list[BaseMessage]:
+    def _prompt_text(profile_or_instructions: NodePromptProfile | str) -> str:
+        if isinstance(profile_or_instructions, NodePromptProfile):
+            return profile_or_instructions.system_prompt
+        return profile_or_instructions
+
+    @staticmethod
+    def build_select_tool_messages(
+        state: dict, profile_or_instructions: NodePromptProfile | str
+    ) -> list[BaseMessage]:
         return [
-            SystemMessage(content=instructions),
+            SystemMessage(content=KnowledgeContextBuilder._prompt_text(profile_or_instructions)),
             HumanMessage(
                 content=canonical(
                     {
@@ -105,9 +113,11 @@ class KnowledgeContextBuilder:
         ]
 
     @staticmethod
-    def build_assess_evidence_messages(state: dict, instructions: str) -> list[BaseMessage]:
+    def build_assess_evidence_messages(
+        state: dict, profile_or_instructions: NodePromptProfile | str
+    ) -> list[BaseMessage]:
         return [
-            SystemMessage(content=instructions),
+            SystemMessage(content=KnowledgeContextBuilder._prompt_text(profile_or_instructions)),
             HumanMessage(
                 content=canonical(
                     {
@@ -119,24 +129,23 @@ class KnowledgeContextBuilder:
         ]
 
     @staticmethod
-    def build_draft_answer_messages(state: dict, instructions: str) -> list[BaseMessage]:
+    def build_draft_answer_messages(
+        state: dict, profile_or_instructions: NodePromptProfile | str
+    ) -> list[BaseMessage]:
         selected = set((state.get("evidence_assessment") or {}).get("selected_ids", []))
         approved_evidence = [
             e
             for e in state.get("retrieval_observation", {}).get("evidence", [])
             if e.get("evidence_id") in selected
         ]
+        payload = {
+            "question": state["retrieval_query"]["query"],
+            "evidence": approved_evidence,
+            "assessment": state.get("evidence_assessment"),
+        }
         return [
-            SystemMessage(content=instructions + preference_instructions(state)),
-            HumanMessage(
-                content=canonical(
-                    {
-                        "question": state["retrieval_query"]["query"],
-                        "evidence": approved_evidence,
-                        "assessment": state.get("evidence_assessment"),
-                    }
-                )
-            ),
+            SystemMessage(content=KnowledgeContextBuilder._prompt_text(profile_or_instructions)),
+            HumanMessage(content=canonical(payload)),
         ]
 
     @staticmethod

@@ -105,19 +105,25 @@ async def test_v6_model_gateway_final_messages_with_history_have_no_duplicate_ev
         ),
     )
     assess_mandatory = KnowledgeContextBuilder.build_assess_evidence_messages(state, "assess rules")
-    final_assess = await gateway._build_input(
+    final_assess, view_assess = await gateway._build_input(
         assess_mandatory, context=ctx, model_usage=ModelCallUsage()
     )
     assert not any(isinstance(m, ToolMessage) for m in final_assess)
+    assert not any(isinstance(m, SystemMessage) for m in final_assess[1:])
+    assert any(isinstance(m, HumanMessage) and m.id == "h-1" for m in final_assess)
+    assert any(isinstance(m, AIMessage) and m.id == "a-1" for m in final_assess)
+    assert len(view_assess["input_hash"]) == 64
     joined_assess = "\n".join(str(m.content) for m in final_assess)
     assert joined_assess.count("普通聊天不得代替批准") == 1
     assert "上一轮问题：什么是模拟退款？" in joined_assess
 
     draft_mandatory = KnowledgeContextBuilder.build_draft_answer_messages(state, "draft rules")
-    final_draft = await gateway._build_input(
+    final_draft, view_draft = await gateway._build_input(
         draft_mandatory, context=ctx, model_usage=ModelCallUsage()
     )
     assert not any(isinstance(m, ToolMessage) for m in final_draft)
+    assert not any(isinstance(m, SystemMessage) for m in final_draft[1:])
+    assert len(view_draft["input_hash"]) == 64
     joined_draft = "\n".join(str(m.content) for m in final_draft)
     assert joined_draft.count("普通聊天不得代替批准") == 1
     assert "上一轮问题：什么是模拟退款？" in joined_draft

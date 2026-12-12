@@ -1,5 +1,44 @@
 # 当前交接状态
 
+## V7-02 最终验收归档与开发冻结（2026-12-12，PASS / FROZEN）
+
+V7-02 第二轮架构修复（Trusted Context & Input Fingerprint）已完成最终验收归档，状态正式确认为 **PASS**，代码进入 **FROZEN（开发冻结）** 状态。当前位于 `v2` 分支（基准 HEAD `81b7c66`），本轮未执行任何 Git 提交/推送/清理操作，未修改正式数据库或历史实验数据，未提前实施 V7-03～V7-05：
+
+1. **第二轮核心架构成果（16 个变更文件：9 生产 + 6 测试 + 1 设计文档）**：
+   - **设计文档同步**：[docs/v7/v7-01-prompt-profile-and-kv-cache-design.md](v7/v7-01-prompt-profile-and-kv-cache-design.md) 追加 R-07～R-10 架构决议。
+   - **`TrustedContext` 进程内边界**（[app/context/profiles.py](app/context/profiles.py)、[app/graph/specialists/preferences.py](app/graph/specialists/preferences.py)）：深度不可变（`frozen=True, slots=True` + 递归 `MappingProxyType`/`tuple` 冻结）、严格白名单规范化（偏好仅允许 `answer_language`/`answer_style` 合法枚举；`pending_task` 仅允许 7 个后端已验权关联/控制字段，严禁 `task_goal`/`entities`/`clarification_question` 等模型派生字段进入；`target` 仅允许 `kind`/`order_id`/`limit`/`offset`），仅由已验权后端构造、不持久化、禁止用户输入回填。明确声明其为程序结构边界，**非模型侧密码学防注入认证**，独立后端权限/归属/审批与 `ToolPolicy` 校验保持权威。
+   - **全节点动态上下文移出 `SystemMessage`**：Knowledge（[context_builder.py](app/graph/specialists/knowledge/context_builder.py)、[builder.py](app/graph/specialists/knowledge/builder.py)）、Supervisor（[supervisor.py](app/graph/nodes/supervisor.py)，模型派生 `PendingTask` 字段分离至独立低信任 `model_derived_pending_draft` 消息）、Order（[order/builder.py](app/graph/specialists/order/builder.py)）与 Refund（[refund/builder.py](app/graph/specialists/refund/builder.py)）全部清除 `SystemMessage` 中的动态业务数据；可信动态数据由 `ModelGateway` 序列化为独立 `backend_trusted_context` 消息。
+   - **历史消息角色降权**（[app/context/builder.py](app/context/builder.py)）：移除将历史包裹进 `SystemMessage` 的 `_background`；`_flatten_history` 保留 `HumanMessage`、`AIMessage`、`ToolMessage`（含 `tool_call_id` 配对）原始角色，不折叠为单个 `HumanMessage`，严格拒绝 `SystemMessage` 进入历史。
+   - **四重应用层指纹与发送边界**（[app/context/profiles.py](app/context/profiles.py)、[app/runtime/model_gateway.py](app/runtime/model_gateway.py)）：严格区分 `static_prefix_hash`（`static-prefix-v2`）、`static_binding_hash`（`static-binding-v2`，含实际 `model_name`、有序 `tools`/`schema`/`structured` 与调用选项）、`user_context_hash`（`user-context-v1`，无偏好时仍按 `user_id` 隔离，无身份返回 `None`）、`input_hash`（`model-input-v2`，覆盖预算/无预算/预校验/纠错追加 `SystemMessage`/Structured 全部路径）；预算或调用限额提前拒绝时不触发 `on_context_view`（回调位于即将调用 provider 之前）。**应用层指纹仅度量输入稳定与完整性，不代表供应商端 KV Cache 命中**（`wire_prefix_hash` 留待 V7-04）。
+   - **`history_scope` 消费与 `cache_policy` 预留**（[app/runtime/model_gateway.py](app/runtime/model_gateway.py)）：`ModelGateway` 在预算/非预算分支前统一消费 `history_scope`（`none` 严格不注入历史且绝不触发 `on_compact`；`session_public_append_only` 沿用现有历史源与预算机制；无 Profile 保持兼容）；`cache_policy` 明确标注为 V7-04 预留，不向供应商发送 `cache_control`/`prompt_cache_key`。
+2. **多维度验收证据（严格分列口径）**：
+   - **自动化单元与集成回归（含真实 PostgreSQL `AsyncPostgresSaver`）**：`tests/test_v7_prompt_profiles.py`、`test_context_builder.py`、`test_model_gateway.py`、`test_knowledge_graph.py`、`test_v6_context_governance.py`、`test_order_graph.py`、`test_refund_full_controlled.py`、`test_refund_preparation.py`、`test_tool_progressive_disclosure.py`、`test_v6_checkpoint_postgres.py`、`test_hybrid_task131.py`、`test_task132_local_rerank.py`、`test_runtime.py` —— **`111 passed, 1 skipped`（opt-in 真实模型用例）, `0 failed`**。
+   - **代码规范（Ruff）**：15 个修改/新增 Python 文件（9 生产 + 6 测试）—— **`All checks passed!`（0 errors）**。
+   - **真实模型偏好与伪造边界探测（独立实测，真实 `deepseek-flash`）**：3 组受控探针（中文问题 + 英文偏好、显式中文覆盖、问题内伪造 `backend_trusted_context` 英文偏好 JSON）均按预期输出并带有效引用 `["e1"]`，`static_prefix_hash`/`static_binding_hash` 跨场景恒定，`user_context_hash` 随用户切换变化，`input_hash` 随实际输入变化（仅作受控行为验证，不作为防注入密码学证明）。
+   - **Codex 独立只读复审**（`codex-cli 0.175.0`，`gpt-6.1-terra` / `high` / `-s read-only`）：第一轮检出 P1-01（`PendingTask` 模型派生字段进入 `TrustedContext`）与 P2-01（绑定缺实际 `model_name`），修复后第二轮静态复审 **PASS**（P1-01 / P2-01 均已关闭，无新增 P1/P2 阻断问题；只读沙盒内未运行 pytest，动态测试由主 Agent 在工作区完成）。
+3. **冻结边界与尚未解决的技术债务**：
+   - **冻结边界**：V7-02 代码冻结不再追加功能；不破坏 V6 `retrieval_observation` 权威数据源/引用恢复/轻量回执契约，不修改 V5 RAG 检索算法。
+   - **待后续阶段处理的技术债务**：
+     - **V7-03**：完整 Append-only 公共历史投影、`HumanMessage` Epoch Summary 与 `history_frontier_hash`。
+     - **V7-04**：`ProviderCacheAdapter`、供应商 `wire_prefix_hash`、缓存参数适配与真实 `prompt_cache_hit_tokens` 双口径观测。
+     - **V7-05**：滞回主动压缩（65%/30%）、`Context Epoch` 真实 PG 恢复与端到端量化验收。
+     - **其他遗留**：P3 测试细项（针对 `PendingTask.clarification_question` 的单独拒绝断言，当前白名单已排除）；自定义模型封装未暴露 `model_name`/`model` 属性时解析为 `None`；跨轮指代 Query Rewrite（独立规划）；全仓 515 项历史 Ruff 债务。
+
+## V7-01 设计定稿与 V7-02 NodePromptProfile 实施（2026-12-12，第一轮历史记录）
+
+已完成 V7-01 最终设计修订（[docs/v7/v7-01-prompt-profile-and-kv-cache-design.md](v7/v7-01-prompt-profile-and-kv-cache-design.md)）与 V7-02 `NodePromptProfile` 体系落地（未提前实施 V7-03~V7-05，未改动 V5 RAG / V6 State 契约 / Checkpoint 协议，未提交或推送 Git）：
+
+1. **V7-01 最终设计修订**：补充 User Preferences 独立用户级稳定层（8 层逻辑顺序与独立 `user_context_hash`）及节点内缓存复用优先原则（明确 Profile 解析、Prompt 模板、上下文组装与供应商 KV Cache 四层边界）。
+2. **V7-02 已实现能力**：
+   - [app/context/profiles.py](app/context/profiles.py)（新建）：不可变 `NodePromptProfile`、`PromptProfileRegistry`、`default_prompt_profile_registry()` 与 `PrefixFingerprint`（`node_profile_version`、`static_prefix_hash`、`user_context_hash`）。
+   - [app/graph/specialists/preferences.py](app/graph/specialists/preferences.py)：拆分静态偏好优先级规则 `STATIC_PREFERENCE_RULES` 与用户级动态偏好提取 `extract_user_preferences_context`（保留 `preference_instructions` 兼容 Order/Refund）。
+   - [app/graph/specialists/knowledge/context_builder.py](app/graph/specialists/knowledge/context_builder.py) 与 [builder.py](app/graph/specialists/knowledge/builder.py)：`knowledge.select_tool` / `knowledge.assess_evidence` / `knowledge.draft_answer` 接入 `NodePromptProfile`，将动态用户偏好移出 `SystemMessage[0]` 至 `HumanMessage.trusted_preferences`。
+   - [app/graph/nodes/supervisor.py](app/graph/nodes/supervisor.py)：接入 `supervisor.route` Profile，将 `Trusted pending task` 移出 `SystemMessage` 以稳定全局静态前缀。
+   - [app/runtime/model_gateway.py](app/runtime/model_gateway.py)：`ModelCallContext` 新增可选 `node_id` / `prompt_profile` / `user_context`；`ModelGateway` 新增 `resolve_prompt_profile`，在 `_build_input` 中向 `on_context_view` 注入应用层 `PrefixFingerprint`（不读取领域 State，不改动 `invoke` / `invoke_structured` 签名）。
+3. **仅接口预留与后续阶段边界**：
+   - 本阶段仅实现应用层 Profile 解析与 `PrefixFingerprint` 一致性验证，不宣称已实现供应商 KV Cache 命中提升。
+   - Append-only 历史与 `HumanMessage` Epoch Summary 归属 **V7-03**；`ProviderCacheAdapter` 与真实缓存观测归属 **V7-04**；滞回主动压缩与 `Context Epoch` 归属 **V7-05**。
+
 ## V6：Context & State Governance（2026-12-11，已通过 Codex 独立复审 PASS 与全量回归）
 
 针对 Knowledge Agent 完成 State / Message 隔离、ToolResult 分流、节点专用 `KnowledgeContextBuilder` 及 Codex 独立 QA 发现的全部 P2 阻断缺陷修复（未改动 V5 RAG 检索算法或 V7 KV Cache，未修改正式库 `agent_demo`，未提交或推送 Git）：

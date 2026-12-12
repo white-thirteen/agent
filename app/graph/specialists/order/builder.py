@@ -15,7 +15,11 @@ from app.graph.contracts import (
     SpecialistInput,
     SpecialistResult,
 )
-from app.graph.specialists.preferences import preference_instructions, read_optional_preferences
+from app.graph.specialists.preferences import (
+    STATIC_PREFERENCE_RULES,
+    build_trusted_context,
+    read_optional_preferences,
+)
 from app.graph.state import SpecialistState
 from app.runtime.context import RunExecutionContext
 from app.runtime.model_gateway import ModelCallContext, ModelCallError
@@ -235,9 +239,10 @@ def build_order_graph(*, gateway, registry, executor, selector=None):
         }
         schemas = list(outcome.binding.schemas)
         instructions = (
-            "You are an order query planner. Use only the supplied tool and exact target. "
-            "Do not invent order facts. If a tool result is already present, finish briefly. "
-            f"Target: {spec}." + preference_instructions(state)
+            "You are an order query planner. Use only the supplied tool and exact target "
+            "from the backend dynamic context message. "
+            "Do not invent order facts. If a tool result is already present, finish briefly."
+            + STATIC_PREFERENCE_RULES
         )
         try:
             result = await gateway.invoke(
@@ -259,6 +264,7 @@ def build_order_graph(*, gateway, registry, executor, selector=None):
                     on_compact=runtime.context.context_compactor,
                     before_attempt=scope.reserve_model_attempt,
                     current_usage=scope.model_usage,
+                    trusted_context=build_trusted_context(state, target=spec),
                 ),
                 model_usage=scope.model_usage(),
                 tools=schemas,

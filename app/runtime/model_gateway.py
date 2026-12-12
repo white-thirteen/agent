@@ -52,6 +52,9 @@ class ModelCallContext:
     prevalidated_summary: bool = False
     reserved_attempts: int = 0
     max_call_attempts: int | None = None
+    node_id: str | None = None
+    prompt_profile: object | None = None
+    trusted_context: object | None = None
 
     def __post_init__(self):
         if self.reserved_attempts < 0 or (
@@ -141,6 +144,15 @@ def _sum_usage(reports: list[UsageReport]) -> UsageReport:
     return UsageReport(*totals, status=status)
 
 
+def _resolve_model_identity(model) -> str | None:
+    """Extract stable configured model name from a LangChain chat model when available."""
+    for attr in ("model_name", "model"):
+        value = getattr(model, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 class ModelGateway:
     def __init__(
         self,
@@ -150,85 +162,214 @@ class ModelGateway:
         context_window=None,
         output_reserve=None,
         require_context_limits=False,
+        prompt_profiles=None,
     ):
         self._model = model
         self._limits = limits
         self._context_window = context_window
         self._output_reserve = output_reserve
         self._require_context_limits = require_context_limits
+        self._prompt_profiles = prompt_profiles
+
+    def resolve_prompt_profile(self, node_id: str):
+        if self._prompt_profiles is None:
+            from app.context.profiles import default_prompt_profile_registry
+
+            self._prompt_profiles = default_prompt_profile_registry()
+        return self._prompt_profiles.resolve(node_id)
 
     @property
     def limits(self) -> ModelCallLimits:
         return self._limits
 
-    async def _build_input(self, messages, *, context, model_usage, tools=(), schema=None):
+    async def _build_input(
+        self,
+        messages,
+        *,
+        context,
+        model_usage,
+        tools=(),
+        schema=None,
+        structured_method: str | None = None,
+        include_raw: bool | None = None,
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+    ):
+        from langchain_core.messages import SystemMessage
         from langchain_core.messages.utils import count_tokens_approximately
 
         from app.context.builder import (
             ContextBudgetExceeded,
             ContextBuilder,
             ContextHistoryBudgetExceeded,
+            assemble_messages,
+        )
+        from app.context.profiles import (
+            TrustedContext,
+            build_binding_payload,
+            compute_input_hash,
+            compute_prefix_fingerprint,
+            compute_static_binding_hash,
+            compute_user_context_hash,
+        )
+
+        if context.trusted_context is not None and not isinstance(
+            context.trusted_context, TrustedContext
+        ):
+            raise TypeError("ModelCallContext.trusted_context must be a TrustedContext or None")
+
+        profile = context.prompt_profile
+        if profile is None and context.node_id is not None:
+            profile = self.resolve_prompt_profile(context.node_id)
+
+        effective_history = (
+            ()
+            if profile is not None and profile.history_scope == "none"
+            else context.history
+        )
+        model_name = _resolve_model_identity(self._model)
+        binding = build_binding_payload(
+            model_profile=profile.model_profile if profile is not None else None,
+            model_name=model_name,
+            toolset_version=profile.toolset_version if profile is not None else None,
+            output_schema_version=profile.output_schema_version if profile is not None else None,
+            tools=tools,
+            schema=schema,
+            structured_method=structured_method,
+            include_raw=include_raw,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
         )
 
         if context.prevalidated_summary:
-            return messages
-        if self._context_window is None or self._output_reserve is None:
+            final_messages = assemble_messages(
+                mandatory=messages,
+                history=(),
+                trusted_context=context.trusted_context,
+            )
+            history_ids: list[str] = []
+            input_tokens = None
+            count_status = "unknown"
+            count_method = None
+            input_hash = compute_input_hash(final_messages, binding=binding)
+        elif self._context_window is None or self._output_reserve is None:
             if self._require_context_limits:
                 raise ModelCallError(
                     "context_budget_unavailable",
                     model_usage=model_usage,
                     usage=UsageReport(None, None, None, "unknown"),
                 )
-            return messages
-        builder = ContextBuilder(
-            token_counter=count_tokens_approximately, count_method="langchain_approximate"
-        )
-
-        def build(history):
-            return builder.build(
+            final_messages = assemble_messages(
                 mandatory=messages,
-                history=history,
-                tools=tools,
-                schema=schema,
-                window_tokens=self._context_window,
-                output_tokens=self._output_reserve,
+                history=effective_history,
+                trusted_context=context.trusted_context,
+            )
+            history_ids = [m.id for interaction in effective_history for m in interaction if m.id]
+            input_tokens = None
+            count_status = "unknown"
+            count_method = None
+            input_hash = compute_input_hash(final_messages, binding=binding)
+        else:
+            builder = ContextBuilder(
+                token_counter=count_tokens_approximately, count_method="langchain_approximate"
             )
 
-        try:
-            result = build(context.history)
-        except ContextHistoryBudgetExceeded:
-            if context.on_compact is None:
+            def build(history):
+                return builder.build(
+                    mandatory=messages,
+                    history=history,
+                    tools=tools,
+                    schema=schema,
+                    window_tokens=self._context_window,
+                    output_tokens=self._output_reserve,
+                    trusted_context=context.trusted_context,
+                    binding=binding,
+                )
+
+            try:
+                result = build(effective_history)
+            except ContextHistoryBudgetExceeded:
+                if context.on_compact is None:
+                    raise ModelCallError(
+                        "context_budget_exceeded",
+                        model_usage=model_usage,
+                        usage=UsageReport(None, None, None, "unknown"),
+                    ) from None
+                compacted_history = await context.on_compact(context)
+                try:
+                    result = build(compacted_history)
+                except ContextBudgetExceeded:
+                    raise ModelCallError(
+                        "context_budget_exceeded",
+                        model_usage=context.current_usage(),
+                        usage=UsageReport(None, None, None, "unknown"),
+                    ) from None
+            except ContextBudgetExceeded:
                 raise ModelCallError(
                     "context_budget_exceeded",
                     model_usage=model_usage,
                     usage=UsageReport(None, None, None, "unknown"),
                 ) from None
-            history = await context.on_compact(context)
-            try:
-                result = build(history)
-            except ContextBudgetExceeded:
-                raise ModelCallError(
-                    "context_budget_exceeded",
-                    model_usage=context.current_usage(),
-                    usage=UsageReport(None, None, None, "unknown"),
-                ) from None
-        except ContextBudgetExceeded:
-            raise ModelCallError(
-                "context_budget_exceeded",
-                model_usage=model_usage,
-                usage=UsageReport(None, None, None, "unknown"),
-            ) from None
-        if context.on_context_view:
-            context.on_context_view(
+            final_messages = list(result.messages)
+            history_ids = list(result.history_ids)
+            input_tokens = result.input_tokens
+            count_status = "estimated"
+            count_method = result.count_method
+            input_hash = result.input_hash
+
+        view: dict[str, object] = {
+            "input_hash": input_hash,
+            "static_binding_hash": compute_static_binding_hash(
+                model_profile=profile.model_profile if profile is not None else None,
+                model_name=model_name,
+                toolset_version=profile.toolset_version if profile is not None else None,
+                output_schema_version=(
+                    profile.output_schema_version if profile is not None else None
+                ),
+                tools=tools,
+                schema=schema,
+                structured_method=structured_method,
+                include_raw=include_raw,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+            ),
+            "user_context_hash": compute_user_context_hash(context.trusted_context),
+            "history_ids": history_ids,
+            "input_tokens": input_tokens,
+            "count_status": count_status,
+            "count_method": count_method,
+        }
+        if profile is not None:
+            has_sys = bool(final_messages and isinstance(final_messages[0], SystemMessage))
+            sys_prompt = (
+                final_messages[0].content
+                if has_sys and isinstance(final_messages[0].content, str)
+                else None
+            )
+            fp = compute_prefix_fingerprint(
+                profile,
+                system_prompt=sys_prompt,
+                has_system_prompt=has_sys,
+                model_name=model_name,
+                tools=tools,
+                schema=schema,
+                structured_method=structured_method,
+                include_raw=include_raw,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                trusted_context=context.trusted_context,
+            )
+            view.update(
                 {
-                    "input_hash": result.input_hash,
-                    "history_ids": list(result.history_ids),
-                    "input_tokens": result.input_tokens,
-                    "count_status": "estimated",
-                    "count_method": result.count_method,
+                    "node_id": fp.node_id,
+                    "node_profile_version": fp.node_profile_version,
+                    "static_prefix_hash": fp.static_prefix_hash,
+                    "static_binding_hash": fp.static_binding_hash,
+                    "user_context_hash": fp.user_context_hash,
+                    "history_scope": profile.history_scope,
                 }
             )
-        return list(result.messages)
+        return final_messages, view
 
     async def invoke(
         self,
@@ -239,24 +380,32 @@ class ModelGateway:
         tools: Sequence[BaseTool | dict] = (),
         max_output_tokens: int | None = None,
     ) -> ModelCallResult:
+        context_view = None
         if isinstance(context, MaintenanceCallContext):
             if tools or context.max_output_tokens <= 0:
                 raise ValueError("Invalid maintenance model call")
             runnable = self._model.bind(max_tokens=context.max_output_tokens, temperature=0)
         else:
-            messages = await self._build_input(
-                messages, context=context, model_usage=model_usage, tools=tools
+            if max_output_tokens is not None and max_output_tokens <= 0:
+                raise ValueError("Invalid model output limit")
+            effective_max_tokens = (
+                self._output_reserve if max_output_tokens is None else max_output_tokens
+            )
+            effective_temp = 0 if context.prevalidated_summary else None
+            messages, context_view = await self._build_input(
+                messages,
+                context=context,
+                model_usage=model_usage,
+                tools=tools,
+                max_output_tokens=effective_max_tokens,
+                temperature=effective_temp,
             )
             if context.current_usage:
                 model_usage = context.current_usage()
-            if max_output_tokens is not None and max_output_tokens <= 0:
-                raise ValueError("Invalid model output limit")
             runnable = self._model.bind_tools(tools) if tools else self._model
-            if max_output_tokens is None:
-                max_output_tokens = self._output_reserve
             options = {}
-            if max_output_tokens is not None:
-                options["max_tokens"] = max_output_tokens
+            if effective_max_tokens is not None:
+                options["max_tokens"] = effective_max_tokens
             if context.prevalidated_summary:
                 options["temperature"] = 0
             if options:
@@ -267,6 +416,7 @@ class ModelGateway:
             context=context,
             model_usage=model_usage,
             structured=False,
+            context_view=context_view,
         )
 
     async def invoke_structured(
@@ -277,8 +427,15 @@ class ModelGateway:
         context: ModelCallContext,
         model_usage: ModelCallUsage,
     ) -> ModelCallResult:
-        messages = await self._build_input(
-            messages, context=context, model_usage=model_usage, schema=schema
+        effective_max_tokens = self._output_reserve if self._output_reserve else None
+        messages, context_view = await self._build_input(
+            messages,
+            context=context,
+            model_usage=model_usage,
+            schema=schema,
+            structured_method=STRUCTURED_METHOD,
+            include_raw=True,
+            max_output_tokens=effective_max_tokens,
         )
         if context.current_usage:
             model_usage = context.current_usage()
@@ -294,12 +451,20 @@ class ModelGateway:
             context=context,
             model_usage=model_usage,
             structured=True,
+            context_view=context_view,
         )
 
-    async def _call_recorded(self, runnable, messages, *, context, model_usage, structured):
+    async def _call_recorded(
+        self, runnable, messages, *, context, model_usage, structured, context_view=None
+    ):
         try:
             result = await self._call(
-                runnable, messages, context=context, model_usage=model_usage, structured=structured
+                runnable,
+                messages,
+                context=context,
+                model_usage=model_usage,
+                structured=structured,
+                context_view=context_view,
             )
         except ModelCallError as error:
             if isinstance(context, ModelCallContext) and context.on_context_usage:
@@ -309,12 +474,15 @@ class ModelGateway:
             context.on_context_usage(result.usage)
         return result
 
-    async def _call(self, runnable, messages, *, context, model_usage, structured):
+    async def _call(
+        self, runnable, messages, *, context, model_usage, structured, context_view=None
+    ):
         reports = []
         current = model_usage
         maintenance = isinstance(context, MaintenanceCallContext)
         initial_attempts = current.model_attempts
         max_retries_for_call = self._limits.max_retries
+        view_emitted = False
         if not maintenance and context.max_call_attempts is not None:
             max_retries_for_call = min(max_retries_for_call, max(0, context.max_call_attempts - 1))
         for retry in range(max_retries_for_call + 1):
@@ -380,6 +548,14 @@ class ModelGateway:
                     else self._limits.timeout_seconds
                 )
                 async with asyncio.timeout(timeout_seconds):
+                    if (
+                        not maintenance
+                        and not view_emitted
+                        and context_view is not None
+                        and context.on_context_view is not None
+                    ):
+                        context.on_context_view(context_view)
+                        view_emitted = True
                     if not maintenance and context.on_provider_call is not None:
                         context.on_provider_call()
                     output = await runnable.ainvoke(messages)

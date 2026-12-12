@@ -324,12 +324,18 @@ def test_v6_postgres_multi_turn_task_isolation_and_coreference():
                 st2["retrieval_observation_ref"]["execution_id"]
                 != st1["retrieval_observation_ref"]["execution_id"]
             )
-            # Final messages delivered to Turn 2 LLM include Turn 1 public history (coreference)
-            # and NEVER include ToolMessage or duplicate Evidence
-            for call_msgs in p2.seen_messages:
+            # Final messages delivered to Turn 2 LLM:
+            # - select_tool (history_scope="none") omits Turn 1 history
+            # - assess_evidence & draft_answer include Turn 1 public history (coreference)
+            # - NEVER include ToolMessage or duplicate Evidence
+            assert len(p2.seen_messages) == 3
+            for idx, call_msgs in enumerate(p2.seen_messages):
                 assert not any(isinstance(m, ToolMessage) for m in call_msgs)
                 joined = "\n".join(str(m.content) for m in call_msgs)
-                assert "模拟退款需要人工审批吗？" in joined
+                if idx == 0:
+                    assert "模拟退款需要人工审批吗？" not in joined
+                else:
+                    assert "模拟退款需要人工审批吗？" in joined
                 assert joined.count("普通聊天不得代替批准") <= 1
         finally:
             await cp_pool.close()

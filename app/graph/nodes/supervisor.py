@@ -1,5 +1,6 @@
 """Gateway routing, bounded structural correction and two kinds of clarification."""
 
+import json
 import re
 from dataclasses import asdict
 
@@ -7,8 +8,8 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Syst
 from langgraph.runtime import Runtime
 from pydantic import ValidationError
 
-from app.agents.prompts.supervisor import SUPERVISOR_SYSTEM_PROMPT
 from app.agents.types import AgentType, TaskType
+from app.context.profiles import TrustedContext, default_prompt_profile_registry
 from app.graph.contracts import GraphProtocolError, NewSupervisorOutput, PendingTask
 from app.graph.state import AgentState
 from app.graph.transfers import apply_route_decision, public_task_messages
@@ -53,12 +54,46 @@ def make_supervisor_node(gateway):
                 "task_status": TaskStatus.NEEDS_INPUT if pending else TaskStatus.REJECTED,
                 "model_call_usage": asdict(scope.model_usage()),
             }
-        messages = [SystemMessage(content=SUPERVISOR_SYSTEM_PROMPT)]
+        supervisor_profile = (
+            gateway.resolve_prompt_profile("supervisor.route")
+            if hasattr(gateway, "resolve_prompt_profile")
+            else default_prompt_profile_registry().resolve("supervisor.route")
+        )
+        messages = [SystemMessage(content=supervisor_profile.system_prompt)]
+        trusted_pending = None
         if pending:
+            dumped = pending.model_dump(mode="json")
+            # Only backend-verified identity & control fields enter TrustedContext.
+            trusted_pending = {
+                "user_id": dumped["user_id"],
+                "conversation_id": dumped["conversation_id"],
+                "workflow_id": dumped["workflow_id"],
+                "task_id": dumped["task_id"],
+                "task_type": dumped["task_type"],
+                "missing_fields": dumped["missing_fields"],
+                "task_message_ids": dumped["task_message_ids"],
+            }
+            # Model-derived task_goal/entities/clarification_question remain untrusted data.
             messages.append(
-                SystemMessage(content="Trusted pending task: " + pending.model_dump_json())
+                HumanMessage(
+                    content=json.dumps(
+                        {
+                            "context_source": "model_derived_pending_draft",
+                            "task_goal": dumped["task_goal"],
+                            "entities": dumped["entities"],
+                            "clarification_question": dumped["clarification_question"],
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
             )
         messages.extend(public_task_messages(state))
+        trusted_context = TrustedContext(
+            user_id=state["user_id"],
+            pending_task=trusted_pending,
+        )
         model_context = ModelCallContext(
             state["run_id"],
             state["task_id"],
@@ -76,6 +111,9 @@ def make_supervisor_node(gateway):
             on_compact=execution.context_compactor,
             before_attempt=scope.reserve_model_attempt,
             current_usage=scope.model_usage,
+            node_id="supervisor.route",
+            prompt_profile=supervisor_profile,
+            trusted_context=trusted_context,
         )
         for correction in range(2):
             try:

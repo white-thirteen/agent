@@ -23,7 +23,11 @@ from app.graph.contracts import (
     SpecialistInput,
     SpecialistResult,
 )
-from app.graph.specialists.preferences import preference_instructions, read_optional_preferences
+from app.graph.specialists.preferences import (
+    STATIC_PREFERENCE_RULES,
+    build_trusted_context,
+    read_optional_preferences,
+)
 from app.graph.state import SpecialistState
 from app.runtime.context import RunExecutionContext
 from app.runtime.model_gateway import ModelCallContext, ModelCallError
@@ -263,8 +267,7 @@ def build_refund_graph(
             result = await gateway.invoke(
                 [
                     SystemMessage(
-                        content="请求退款时必须调用所提供的模拟退款工具；只使用指定订单号："
-                        + state["order_id"]
+                        content="请求退款时必须调用所提供的模拟退款工具；只使用后端动态上下文中指定的订单号。"
                     ),
                     *state["messages"],
                 ],
@@ -285,6 +288,11 @@ def build_refund_graph(
                     on_compact=runtime.context.context_compactor,
                     before_attempt=runtime.context.scope.reserve_model_attempt,
                     current_usage=runtime.context.scope.model_usage,
+                    trusted_context=build_trusted_context(
+                        state,
+                        target={"order_id": state["order_id"]},
+                        include_preferences=False,
+                    ),
                 ),
                 model_usage=runtime.context.scope.model_usage(),
                 tools=schemas,
@@ -642,7 +650,7 @@ def build_refund_graph(
                 [
                     SystemMessage(
                         content="简短结束本次模拟退款流程，不补充未提供的事实。"
-                        + preference_instructions(state)
+                        + STATIC_PREFERENCE_RULES
                     ),
                     *messages,
                 ],
@@ -663,6 +671,7 @@ def build_refund_graph(
                     on_compact=runtime.context.context_compactor,
                     before_attempt=runtime.context.scope.reserve_model_attempt,
                     current_usage=runtime.context.scope.model_usage,
+                    trusted_context=build_trusted_context(state, include_preferences=True),
                 ),
                 model_usage=runtime.context.scope.model_usage(),
             )

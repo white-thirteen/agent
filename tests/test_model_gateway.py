@@ -202,3 +202,161 @@ async def test_real_langchain_tool_bindings_do_not_mutate_shared_model():
         assert requests[0]["tools"][0]["function"]["name"] == "first"
         assert requests[1]["tools"][0]["function"]["name"] == "second"
         assert model.model_kwargs == {}
+
+
+async def test_input_hash_covers_final_messages_tools_and_structured_binding():
+    from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+
+    class _RecordingModel:
+        def bind_tools(self, tools):
+            return self
+
+        def bind(self, **kwargs):
+            return self
+
+        def with_structured_output(self, schema, **kwargs):
+            return self
+
+        async def ainvoke(self, messages):
+            return {
+                "raw": known_message(),
+                "parsed": Answer(answer="ok"),
+                "parsing_error": None,
+            }
+
+    class _PlainModel:
+        def bind_tools(self, tools):
+            return self
+
+        def bind(self, **kwargs):
+            return self
+
+        async def ainvoke(self, messages):
+            return known_message()
+
+    class _AltAnswer(BaseModel):
+        answer: str
+        extra: int = 0
+
+    views: list[dict] = []
+    ctx = ModelCallContext(
+        "run-1",
+        "task-1",
+        AgentType.SUPERVISOR,
+        on_context_view=views.append,
+    )
+    plain_gw = ModelGateway(_PlainModel(), ModelCallLimits(10, 1, 0))
+    base_msgs = [SystemMessage(content="sys"), HumanMessage(content="hi")]
+
+    # Identical calls yield identical input_hash (no-budget path included).
+    await plain_gw.invoke(base_msgs, context=ctx, model_usage=ModelCallUsage())
+    await plain_gw.invoke(base_msgs, context=ctx, model_usage=ModelCallUsage())
+    assert len(views) == 2
+    assert views[0]["input_hash"] == views[1]["input_hash"]
+
+    # Changing message role/content or adding ToolMessage changes input_hash.
+    await plain_gw.invoke(
+        [
+            SystemMessage(content="sys"),
+            AIMessage(content="", tool_calls=[{"id": "c1", "name": "t", "args": {}}]),
+            ToolMessage(content="res", tool_call_id="c1"),
+        ],
+        context=ctx,
+        model_usage=ModelCallUsage(),
+    )
+    assert views[2]["input_hash"] != views[0]["input_hash"]
+
+    # Adding tool definition changes both input_hash and static_binding_hash.
+    tool = {
+        "type": "function",
+        "function": {"name": "lookup", "description": "d", "parameters": {"type": "object"}},
+    }
+    await plain_gw.invoke(base_msgs, context=ctx, model_usage=ModelCallUsage(), tools=[tool])
+    assert views[3]["input_hash"] != views[0]["input_hash"]
+    assert views[3]["static_binding_hash"] != views[0]["static_binding_hash"]
+
+    # Structured output schema change updates both input_hash and static_binding_hash.
+    struct_gw = ModelGateway(_RecordingModel(), ModelCallLimits(10, 1, 0))
+    await struct_gw.invoke_structured(
+        base_msgs, schema=Answer, context=ctx, model_usage=ModelCallUsage()
+    )
+    await struct_gw.invoke_structured(
+        base_msgs, schema=_AltAnswer, context=ctx, model_usage=ModelCallUsage()
+    )
+    assert views[4]["input_hash"] != views[5]["input_hash"]
+    assert views[4]["static_binding_hash"] != views[5]["static_binding_hash"]
+
+
+async def test_correction_and_early_paths_report_actual_input():
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    class _PlainModel:
+        def bind(self, **kwargs):
+            return self
+
+        async def ainvoke(self, messages):
+            return known_message()
+
+    views: list[dict] = []
+    # 1. Correction retry with appended SystemMessage produces a new input_hash.
+    gw = ModelGateway(
+        _PlainModel(), ModelCallLimits(5, 1, 0), context_window=2048, output_reserve=64
+    )
+    ctx = ModelCallContext(
+        "run-1",
+        "task-1",
+        AgentType.SUPERVISOR,
+        node_id="supervisor.route",
+        on_context_view=views.append,
+    )
+    msgs = [SystemMessage(content="sys"), HumanMessage(content="q")]
+    await gw.invoke(msgs, context=ctx, model_usage=ModelCallUsage())
+    await gw.invoke(
+        [*msgs, SystemMessage(content="Return valid output.")],
+        context=ctx,
+        model_usage=ModelCallUsage(),
+    )
+    assert len(views) == 2
+    assert views[0]["input_hash"] != views[1]["input_hash"]
+    # Static prefix stays bound to first SystemMessage; full input_hash captures correction.
+    assert views[0]["static_prefix_hash"] == views[1]["static_prefix_hash"]
+
+    # 2. prevalidated_summary path reports input_hash when actually sent.
+    preval_ctx = ModelCallContext(
+        "run-1",
+        "task-1",
+        AgentType.SUPERVISOR,
+        prevalidated_summary=True,
+        on_context_view=views.append,
+    )
+    await gw.invoke(msgs, context=preval_ctx, model_usage=ModelCallUsage())
+    assert len(views) == 3 and len(views[2]["input_hash"]) == 64
+
+    # 3. Rejected before send (model_limit_exceeded) must NOT emit on_context_view.
+    before = len(views)
+    with pytest.raises(ModelCallError) as exc:
+        await gw.invoke(msgs, context=ctx, model_usage=ModelCallUsage(5))
+    assert exc.value.code == "model_limit_exceeded"
+    assert len(views) == before
+
+    # 4. Switching actual model_name changes static_binding_hash and input_hash for same profile.
+    class _NamedModel(_PlainModel):
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+    model_views: list[dict] = []
+    model_ctx = ModelCallContext(
+        "run-1",
+        "task-1",
+        AgentType.SUPERVISOR,
+        node_id="supervisor.route",
+        on_context_view=model_views.append,
+    )
+    gw_a = ModelGateway(_NamedModel("deepseek-chat"), ModelCallLimits(4, 1, 0))
+    gw_b = ModelGateway(_NamedModel("deepseek-reasoner"), ModelCallLimits(4, 1, 0))
+    await gw_a.invoke(msgs, context=model_ctx, model_usage=ModelCallUsage())
+    await gw_b.invoke(msgs, context=model_ctx, model_usage=ModelCallUsage())
+    assert len(model_views) == 2
+    assert model_views[0]["static_prefix_hash"] == model_views[1]["static_prefix_hash"]
+    assert model_views[0]["static_binding_hash"] != model_views[1]["static_binding_hash"]
+    assert model_views[0]["input_hash"] != model_views[1]["input_hash"]
