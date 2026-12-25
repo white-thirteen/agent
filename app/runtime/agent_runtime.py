@@ -3,16 +3,28 @@
 import asyncio
 import logging
 import time
+from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from math import ceil
 from uuid import uuid4
 
+import psycopg
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command, StateSnapshot
+from psycopg_pool import PoolClosed, PoolTimeout
 from pydantic import ValidationError
 
+from app.context.v7_repository import (
+    ApprovalConflictBlockedError,
+    CasConflictError,
+    CommitIntentConflictError,
+    GenerationMismatchError,
+    LeaseConflictError,
+    SessionLifecycleBlockedError,
+    StaleFencingTokenError,
+)
 from app.core.errors import AgentNotReadyError, RuntimeRequestError
 from app.graph.contracts import (
     ExecutionContext,
@@ -22,6 +34,7 @@ from app.graph.contracts import (
     SpecialistResult,
 )
 from app.graph.state import create_turn_state
+from app.infrastructure.fenced_checkpoint import FencedPostgresSaver, FencingError, fencing_scope
 from app.runtime.context import (
     DemoContext,
     RefundRecoveryContext,
@@ -42,6 +55,13 @@ from app.runtime.models import (
 )
 from app.runtime.refund_checkpoint import classify_refund_checkpoint
 from app.runtime.run_scope import RunScope
+from app.runtime.v7_coordinator import (
+    V7RunCommitHook,
+    V7RuntimeCoordinator,
+    compute_checkpoint_frontier,
+    resolve_override_state,
+)
+from app.runtime.v7_recovery import V7RecoveryEngine
 from app.streaming.events import RuntimeEvent
 from app.streaming.subscription import EventSubscription, SubscriptionOwner
 
@@ -86,7 +106,35 @@ class AgentRuntime:
         context_read_bytes=1048576,
         context_settings=None,
         context_gateway=None,
+        v7_repository=None,
+        owner_instance_id: str | None = None,
+        lease_ttl_seconds: float = 30.0,
+        lease_renew_interval_seconds: float = 10.0,
     ):
+        self._v7 = None
+        if v7_repository is not None:
+            self._v7 = V7RuntimeCoordinator(
+                v7_repository,
+                owner_instance_id=owner_instance_id,
+                lease_ttl_seconds=lease_ttl_seconds,
+                lease_renew_interval_seconds=lease_renew_interval_seconds,
+            )
+            if graph is not None and not isinstance(
+                getattr(graph, "checkpointer", None), FencedPostgresSaver
+            ):
+                raise ValueError("V7 runtime requires a graph compiled with FencedPostgresSaver")
+        self._v7_recovery = (
+            V7RecoveryEngine(
+                self._v7,
+                graph,
+                approval_service=approval_service,
+                refund_service=refund_service,
+                context_manager=context_manager,
+                inspect_refund_checkpoint=self._inspect_refund_checkpoint,
+            )
+            if self._v7 is not None
+            else None
+        )
         self._graph = graph
         self._limits = run_limits
         self._queue_capacity = queue_capacity
@@ -113,9 +161,168 @@ class AgentRuntime:
                 self, context_manager, graph, context_gateway, context_settings
             )
 
+    async def _v7_acquire(self, user_id, conversation_id, thread):
+        try:
+            return await self._v7.ensure_and_acquire_lease(
+                user_id=user_id, conversation_id=conversation_id, thread_id=thread
+            )
+        except LeaseConflictError:
+            raise RuntimeRequestError("thread_busy") from None
+        except ApprovalConflictBlockedError:
+            raise self._v7_admission_error("approval_interrupt_conflict") from None
+        except CommitIntentConflictError:
+            raise RuntimeRequestError("execution_uncertain") from None
+        except (
+            SessionLifecycleBlockedError,
+            GenerationMismatchError,
+            StaleFencingTokenError,
+            FencingError,
+            CasConflictError,
+            psycopg.Error,
+            PoolClosed,
+            PoolTimeout,
+        ):
+            raise RuntimeRequestError("state_unavailable") from None
+
+    async def _v7_check_admission_gates(self, ctx, *, check_outcomes=False):
+        try:
+            block = await self._v7.repo.get_active_conflict_block(
+                ctx.thread_id, ctx.thread_generation
+            )
+            if block is not None:
+                raise self._v7_admission_error("approval_interrupt_conflict")
+            intent = await self._v7.repo.get_active_intent(
+                ctx.user_id, ctx.conversation_id, ctx.thread_generation
+            )
+            if intent is not None:
+                code = (
+                    "context_commit_rejected"
+                    if intent["recovery_blocked"]
+                    else "context_commit_pending"
+                )
+                raise self._v7_admission_error(code)
+            if check_outcomes:
+                outcomes = await self._v7.list_thread_outcomes(
+                    user_id=ctx.user_id,
+                    conversation_id=ctx.conversation_id,
+                    thread_id=ctx.thread_id,
+                    thread_generation=ctx.thread_generation,
+                )
+                if outcomes:
+                    latest = outcomes[0]
+                    completed_task = any(
+                        o["task_id"] == latest["task_id"] and o["execution_status"] == "COMPLETED"
+                        for o in outcomes
+                    )
+                    if latest["execution_status"] == "RUNNING":
+                        raise RuntimeRequestError("execution_uncertain")
+                    if not completed_task:
+                        if (latest["error"] or {}).get(
+                            "code"
+                        ) == "run_interrupted_reconcile_required":
+                            raise RuntimeRequestError("execution_uncertain")
+                        if self._v7_recovery is not None and latest["execution_status"] == "FAILED":
+                            (
+                                refunds,
+                                approvals,
+                            ) = await self._v7_recovery.read_task_refund_and_approval_facts(
+                                user_id=ctx.user_id,
+                                conversation_id=ctx.conversation_id,
+                                thread_id=ctx.thread_id,
+                                thread_generation=ctx.thread_generation,
+                                task_id=latest["task_id"],
+                            )
+                            if any(r["status"] in ("SUCCEEDED", "PENDING") for r in refunds):
+                                raise RuntimeRequestError("execution_uncertain")
+        except (psycopg.Error, PoolClosed, PoolTimeout, OSError):
+            raise RuntimeRequestError("state_unavailable") from None
+
+    async def _v7_admit(self, ctx, run_id, task_id, mode):
+        try:
+            await self._v7_check_admission_gates(ctx)
+            await self._v7.admit_run(ctx=ctx, run_id=run_id, task_id=task_id, execution_mode=mode)
+        except LeaseConflictError:
+            raise RuntimeRequestError("thread_busy") from None
+        except ApprovalConflictBlockedError:
+            raise self._v7_admission_error("approval_interrupt_conflict") from None
+        except CommitIntentConflictError:
+            raise RuntimeRequestError("execution_uncertain") from None
+        except (
+            SessionLifecycleBlockedError,
+            GenerationMismatchError,
+            StaleFencingTokenError,
+            FencingError,
+            CasConflictError,
+            psycopg.Error,
+            PoolClosed,
+            PoolTimeout,
+        ):
+            raise RuntimeRequestError("state_unavailable") from None
+
+    @staticmethod
+    def _v7_admission_error(code):
+        return RuntimeRequestError(code)
+
+    async def _v7_suspend(self, record, status, task_status):
+        await self._v7.mark_outcome_suspended(
+            ctx=record.fencing_context,
+            run_id=record.context.run_id,
+            execution_status=status,
+            task_status=task_status,
+            model_call_usage=asdict(record.execution.scope.model_usage()),
+            run_usage=asdict(record.execution.scope.run_usage()),
+            usage_complete=record.usage_complete,
+            final_answer=record.final_answer if status == "WAITING_INPUT" else None,
+            sources=record.sources if status == "WAITING_INPUT" else [],
+        )
+
+    async def _bind_active_override(self, record, checkpoint_id=None):
+        scope = record.execution.scope
+        override_id = getattr(scope, "active_override_id", None)
+        ctx = record.fencing_context
+        if self._v7 is None or ctx is None or override_id is None:
+            return
+        if checkpoint_id is None:
+            snapshot = await self._graph.aget_state(
+                {"configurable": {"thread_id": record.context.thread_id}}
+            )
+            checkpoint_id = snapshot.config["configurable"]["checkpoint_id"]
+        await self._v7.bind_override(
+            ctx=ctx,
+            override_id=override_id,
+            task_id=record.execution.context.task_id,
+            bound_checkpoint_id=checkpoint_id,
+            last_used_run_id=record.context.run_id,
+        )
+
     @property
     def is_ready(self) -> bool:
         return self._graph is not None and not self._stopping
+
+    async def reconcile_thread(self, **kwargs):
+        if self._v7_recovery is None:
+            raise AgentNotReadyError()
+        return await self._v7_recovery.reconcile_thread(**kwargs)
+
+    async def manual_reconcile_unfreeze_and_recover(self, **kwargs):
+        if self._v7_recovery is None:
+            raise AgentNotReadyError()
+        return await self._v7_recovery.manual_reconcile_unfreeze_and_recover(**kwargs)
+
+    async def manual_reconcile_abort(self, **kwargs):
+        if self._v7_recovery is None:
+            raise AgentNotReadyError()
+        return await self._v7_recovery.manual_reconcile_abort(**kwargs)
+
+    async def transition_conflict_block(self, **kwargs):
+        if self._v7_recovery is None:
+            raise AgentNotReadyError()
+        return await self._v7_recovery.transition_conflict_block(**kwargs)
+
+    async def admit_or_takeover_reconcile_run(self, **kwargs):
+        if self._v7_recovery is None:
+            raise AgentNotReadyError()
+        return await self._v7_recovery.admit_or_takeover_reconcile_run(**kwargs)
 
     async def _inspect_refund_checkpoint(self, approval, application, *, audit=False):
         """Read the current nested snapshot; classification itself never advances a run."""
@@ -179,6 +386,74 @@ class AgentRuntime:
             raise RuntimeRequestError("state_unavailable") from None
         return classify_refund_checkpoint(root, approval, application)
 
+    async def decide_approval(
+        self, reference, *, actor, decision, expected_subject_digest, service=None
+    ):
+        from app.workflows.approvals import ApprovalActor, ApprovalError
+
+        approval_service = service or self._approval_service
+        if not isinstance(actor, ApprovalActor):
+            raise RuntimeRequestError("approval_binding_conflict")
+        if self._stopping:
+            raise RuntimeRequestError("runtime_stopping")
+        if approval_service is None:
+            raise RuntimeRequestError("approval_unavailable")
+        if self._v7 is None:
+            return await approval_service.decide(
+                reference.approval_id,
+                actor=actor,
+                decision=decision,
+                expected_subject_digest=expected_subject_digest,
+            )
+        approval, _ = await approval_service.get_application(reference.approval_id)
+        subject = approval["subject_snapshot"]
+        thread = subject["thread_id"]
+        if thread in self._claims:
+            raise RuntimeRequestError("thread_busy")
+        token = object()
+        self._claims[thread] = token
+        ctx = None
+        try:
+            ctx = await self._v7_acquire(subject["user_id"], subject["conversation_id"], thread)
+            await self._v7_check_admission_gates(ctx)
+            approval, _ = await approval_service.get_application(reference.approval_id)
+            subject = approval["subject_snapshot"]
+            if (subject["thread_id"], subject["user_id"], subject["conversation_id"]) != (
+                thread,
+                ctx.user_id,
+                ctx.conversation_id,
+            ) or (
+                "thread_generation" in approval
+                and (
+                    approval["user_id"],
+                    approval["conversation_id"],
+                    str(approval["thread_id"]),
+                    approval["thread_generation"],
+                )
+                != (ctx.user_id, ctx.conversation_id, str(ctx.thread_id), ctx.thread_generation)
+            ):
+                raise ApprovalError("approval_subject_mismatch")
+            with fencing_scope(ctx):
+                return await approval_service.decide(
+                    reference.approval_id,
+                    actor=actor,
+                    decision=decision,
+                    expected_subject_digest=expected_subject_digest,
+                )
+        except (FencingError, StaleFencingTokenError, GenerationMismatchError):
+            raise RuntimeRequestError("state_unavailable") from None
+        finally:
+            try:
+                if ctx is not None:
+                    release = asyncio.create_task(self._v7.release_lease_safely(ctx))
+                    try:
+                        await asyncio.shield(release)
+                    except asyncio.CancelledError:
+                        release.add_done_callback(self._log_cleanup_failure)
+                        raise
+            finally:
+                self._release(thread, token)
+
     async def repair_approval_binding(self, reference, *, actor):
         """Bind an existing, uniquely verified interrupt without starting a new Run."""
         import psycopg
@@ -210,7 +485,12 @@ class AgentRuntime:
             raise RuntimeRequestError("thread_busy")
         token = object()
         self._claims[thread] = token
+        ctx = None
         try:
+            if self._v7 is not None:
+                subject = approval["subject_snapshot"]
+                ctx = await self._v7_acquire(subject["user_id"], subject["conversation_id"], thread)
+                await self._v7_check_admission_gates(ctx)
             try:
                 approval, application = await self._approval_service.get_application(
                     reference.approval_id
@@ -226,6 +506,25 @@ class AgentRuntime:
                 raise RuntimeRequestError("approval_binding_unavailable") from None
             if approval["subject_snapshot"]["thread_id"] != thread:
                 raise RuntimeRequestError("approval_binding_conflict")
+            if ctx is not None:
+                subject = approval["subject_snapshot"]
+                if (subject["user_id"], subject["conversation_id"]) != (
+                    ctx.user_id,
+                    ctx.conversation_id,
+                ):
+                    raise RuntimeRequestError("approval_binding_conflict")
+                if "thread_generation" in approval and (
+                    approval["user_id"],
+                    approval["conversation_id"],
+                    str(approval["thread_id"]),
+                    approval["thread_generation"],
+                ) != (
+                    ctx.user_id,
+                    ctx.conversation_id,
+                    str(ctx.thread_id),
+                    ctx.thread_generation,
+                ):
+                    raise RuntimeRequestError("approval_binding_conflict")
             inspected = await self._inspect_refund_checkpoint(approval, application)
             if inspected.kind != "pending":
                 raise RuntimeRequestError("approval_binding_conflict")
@@ -243,7 +542,10 @@ class AgentRuntime:
                 approval["decision"],
             )
             try:
-                await self._approval_service.bind_interrupt(reference.approval_id, binding)
+                with fencing_scope(ctx) if ctx is not None else nullcontext():
+                    await self._approval_service.bind_interrupt(reference.approval_id, binding)
+            except (FencingError, StaleFencingTokenError, GenerationMismatchError):
+                raise RuntimeRequestError("state_unavailable") from None
             except ApprovalError:
                 raise RuntimeRequestError("approval_binding_conflict") from None
             except (psycopg.Error, PoolClosed, PoolTimeout):
@@ -254,7 +556,16 @@ class AgentRuntime:
                 "repaired": not inspected.bound,
             }
         finally:
-            self._release(thread, token)
+            try:
+                if ctx is not None and self._v7 is not None:
+                    release = asyncio.create_task(self._v7.release_lease_safely(ctx))
+                    try:
+                        await asyncio.shield(release)
+                    except asyncio.CancelledError:
+                        release.add_done_callback(self._log_cleanup_failure)
+                        raise
+            finally:
+                self._release(thread, token)
 
     async def resume_approval(self, reference, *, actor):
         """Admit an original approval continuation under the existing thread gate."""
@@ -313,7 +624,10 @@ class AgentRuntime:
         token = object()
         self._claims[thread] = token
         accepted = False
+        ctx = None
         try:
+            if self._v7 is not None:
+                ctx = await self._v7_acquire(subject["user_id"], subject["conversation_id"], thread)
             try:
                 approval, application = await self._approval_service.get_application(
                     reference.approval_id
@@ -322,6 +636,18 @@ class AgentRuntime:
                 raise RuntimeRequestError("approval_binding_conflict") from None
             except (psycopg.Error, PoolClosed, PoolTimeout):
                 raise RuntimeRequestError("approval_resume_unavailable") from None
+            if (
+                ctx is not None
+                and "thread_generation" in approval
+                and (
+                    approval["user_id"],
+                    approval["conversation_id"],
+                    str(approval["thread_id"]),
+                    approval["thread_generation"],
+                )
+                != (ctx.user_id, ctx.conversation_id, str(ctx.thread_id), ctx.thread_generation)
+            ):
+                raise RuntimeRequestError("approval_binding_conflict")
             subject = approval["subject_snapshot"]
             if subject["thread_id"] != thread:
                 raise RuntimeRequestError("approval_binding_conflict")
@@ -472,11 +798,14 @@ class AgentRuntime:
                     and state.child.next in (("execute_refund",), ("record_tool_outcome",)),
                 )
             try:
-                await self._approval_service.prepare_resume(
-                    reference.approval_id,
-                    interrupt_id=approval["interrupt_id"],
-                    checkpoint_ns=approval["checkpoint_ns"],
-                )
+                with fencing_scope(ctx) if ctx is not None else nullcontext():
+                    await self._approval_service.prepare_resume(
+                        reference.approval_id,
+                        interrupt_id=approval["interrupt_id"],
+                        checkpoint_ns=approval["checkpoint_ns"],
+                    )
+            except (FencingError, StaleFencingTokenError, GenerationMismatchError):
+                raise RuntimeRequestError("state_unavailable") from None
             except ApprovalError as error:
                 code = (
                     "approval_pending"
@@ -544,6 +873,11 @@ class AgentRuntime:
                     m.id and m.id.startswith("summary:") for i in child_history for m in i
                 ):
                     raise RuntimeRequestError("state_unavailable")
+            if ctx is not None:
+                if state.kind != "pending":
+                    raise RuntimeRequestError("execution_uncertain")
+                await self._v7_admit(ctx, run_id, subject["task_id"], "RESUME")
+            effective_ref = root.values.get("context_ref") if root and root.values else None
             execution = RunExecutionContext(
                 trusted,
                 thread,
@@ -551,8 +885,20 @@ class AgentRuntime:
                 scope,
                 "resume" if state.kind == "pending" else "reconcile",
                 recovery,
+                fencing_context=ctx,
+                context_ref=effective_ref,
+                context_epoch=(int(effective_ref["revision"]) if effective_ref else 0)
+                if ctx is not None
+                else None,
             )
-            record = RunRecord(context, execution, None, ("", "approval_resume"), datetime.now(UTC))
+            record = RunRecord(
+                context,
+                execution,
+                None,
+                ("", "approval_resume"),
+                datetime.now(UTC),
+                fencing_context=ctx,
+            )
             record.usage_complete = complete_usage
             self._records[run_id] = record
             graph_input = (
@@ -575,7 +921,11 @@ class AgentRuntime:
             )
         finally:
             if not accepted:
-                self._release(thread, token)
+                try:
+                    if ctx is not None:
+                        await self._v7.release_lease_safely(ctx)
+                finally:
+                    self._release(thread, token)
 
     async def can_resume_approval(self, reference):
         """Read-only current eligibility; admission rechecks everything under the gate."""
@@ -745,7 +1095,11 @@ class AgentRuntime:
         self._claims[thread] = token
         accepted = False
         record = None
+        ctx = None
         try:
+            if self._v7 is not None:
+                ctx = await self._v7_acquire(context.user_id, context.conversation_id, thread)
+                await self._v7_check_admission_gates(ctx, check_outcomes=True)
             saved = await self._load_state(
                 user_id=context.user_id, conversation_id=context.conversation_id, thread_id=thread
             )
@@ -854,6 +1208,13 @@ class AgentRuntime:
                     {"configurable": {"thread_id": thread}}
                 )
                 compactor = self._run_compactor(context, source_snapshot, scope)
+            if ctx is not None:
+                await self._v7_admit(ctx, context.run_id, task_id, "NORMAL")
+            effective_ref = (
+                {"revision": int(plan["revision"]), "summary_id": str(plan["summary_id"])}
+                if plan
+                else (saved.get("context_ref") if saved else None)
+            )
             execution = RunExecutionContext(
                 trusted,
                 thread,
@@ -869,9 +1230,19 @@ class AgentRuntime:
                     )
                 ),
                 context_compactor=compactor,
+                fencing_context=ctx,
+                context_ref=effective_ref,
+                context_epoch=(int(effective_ref["revision"]) if effective_ref else 0)
+                if ctx is not None
+                else None,
             )
             record = RunRecord(
-                context, execution, options.request_id, fingerprint, datetime.now(UTC)
+                context,
+                execution,
+                options.request_id,
+                fingerprint,
+                datetime.now(UTC),
+                fencing_context=ctx,
             )
             # No awaits from registration through owner adoption, task creation and return.
             self._records[context.run_id] = record
@@ -895,7 +1266,11 @@ class AgentRuntime:
                     self._records.pop(context.run_id, None)
                     if options.request_id is not None:
                         self._requests.pop(key, None)
-                self._release(thread, token)
+                try:
+                    if ctx is not None:
+                        await self._v7.release_lease_safely(ctx)
+                finally:
+                    self._release(thread, token)
 
     async def _confirm_context(self, thread_id, user_id, conversation_id, *, record_receipt=True):
         """Receipt only follows a real Saver read; it never advances or resumes the graph."""
@@ -1172,6 +1547,61 @@ class AgentRuntime:
                     [HumanMessage(content=summary.text, id="summary:" + summary.summary_id)],
                     *remainder,
                 ]
+                ctx = getattr(scope, "v7_fencing_context", None)
+                if getattr(self, "_v7", None) is not None and ctx is not None:
+                    from app.context.frontier import compute_summary_content_hash
+
+                    task_id = scope.v7_task_id
+                    old = await self._v7.get_active_override(
+                        user_id=ctx.user_id,
+                        conversation_id=ctx.conversation_id,
+                        thread_id=ctx.thread_id,
+                        thread_generation=ctx.thread_generation,
+                        task_id=task_id,
+                    )
+                    anchor = await self._v7.repo.get_active_anchor(
+                        ctx.user_id, ctx.conversation_id, ctx.thread_generation
+                    )
+                    if anchor is None:
+                        raise GraphProtocolError("Compaction anchor unavailable")
+                    remainder_ids = [m.id for group in remainder for m in group if m.id]
+                    _, hot, _ = compute_checkpoint_frontier(snapshot.values)
+                    frontier, _, _ = compute_checkpoint_frontier(
+                        {
+                            **snapshot.values,
+                            "context_ref": {
+                                "revision": 1,
+                                "summary_id": summary.summary_id,
+                            },
+                        },
+                        summary_text=summary.text,
+                        excluded_message_ids=[mid for mid in hot if mid not in set(remainder_ids)],
+                    )
+                    if old:
+                        await self._v7.discard_override(
+                            ctx=ctx, override_id=old["override_id"], task_id=task_id
+                        )
+                    override_id = str(uuid4())
+                    await self._v7.prepare_override(
+                        ctx=ctx,
+                        override_id=override_id,
+                        task_id=task_id,
+                        generation=old["generation"] + 1 if old else 1,
+                        created_by_run_id=context.run_id,
+                        last_used_run_id=context.run_id,
+                        base_epoch_id=anchor["epoch_id"],
+                        base_frontier_hash=anchor["frontier_hash"],
+                        base_checkpoint_id=source["checkpoint"],
+                        summary_id=summary.summary_id,
+                        summary_content_hash=compute_summary_content_hash(summary.text),
+                        covered_message_ids=sorted(selected),
+                        remainder_message_ids=remainder_ids,
+                        override_frontier_hash=frontier.frontier_hash,
+                    )
+                    scope.active_override_id = override_id
+                    hook = getattr(scope, "v7_commit_hook", None)
+                    if hook is not None:
+                        hook.active_override_id = override_id
                 scope.context_history_override = result
                 return tuple(tuple(i) for i in result)
             except ModelCallError:
@@ -1204,10 +1634,92 @@ class AgentRuntime:
         except Exception as error:
             logger.warning("State read failed category=%s", type(error).__name__)
             raise RuntimeRequestError("state_unavailable") from None
-        if snapshot.next or getattr(snapshot, "interrupts", ()):
+        saved = snapshot.values
+        interrupted = getattr(snapshot, "interrupts", ())
+        if (
+            interrupted
+            or snapshot.next
+            or (
+                self._v7 is not None
+                and saved
+                and saved.get("task_status") in (TaskStatus.RUNNING, TaskStatus.FAILED)
+            )
+        ):
+            if self._v7 is not None and saved:
+                try:
+                    generation = await self._v7.repo.get_generation_state(thread_id)
+                    if generation and generation["lifecycle_state"] == "ACTIVE":
+                        revision = generation["current_generation"]
+                        block = await self._v7.repo.get_active_conflict_block(thread_id, revision)
+                        intent = await self._v7.repo.get_active_intent(
+                            user_id, conversation_id, revision
+                        )
+                        outcomes = await self._v7.list_thread_outcomes(
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            thread_id=thread_id,
+                            thread_generation=revision,
+                        )
+                        if block is None and intent is None and outcomes:
+                            outcome = outcomes[0]
+                            if interrupted and (
+                                saved.get("user_id") == user_id
+                                and saved.get("conversation_id") == conversation_id
+                                and outcome["execution_status"] == "FAILED"
+                                and (outcome["error"] or {}).get("code")
+                                == "approval_interrupt_conflict"
+                                and outcome["active_commit_id"] is None
+                            ):
+                                async with self._v7.repo.pool.connection() as conn:
+                                    cursor = await conn.execute(
+                                        "SELECT 1 FROM approval_conflict_blocks "
+                                        "WHERE user_id=%s AND conversation_id=%s AND thread_id=%s "
+                                        "AND thread_generation=%s AND old_run_id=%s "
+                                        "AND status='TERMINATED' LIMIT 1",
+                                        (
+                                            user_id,
+                                            conversation_id,
+                                            thread_id,
+                                            revision,
+                                            outcome["run_id"],
+                                        ),
+                                    )
+                                    if await cursor.fetchone():
+                                        return {**saved, "task_status": TaskStatus.FAILED}
+                            if not interrupted and (
+                                saved.get("user_id") == user_id
+                                and saved.get("conversation_id") == conversation_id
+                                and outcome["execution_status"] == "FAILED"
+                                and outcome["context_commit_status"]
+                                in ("NONE", "COMMITTED", "FAILED")
+                                and outcome["active_commit_id"] is None
+                                and (outcome["error"] or {}).get("code")
+                                != "run_interrupted_reconcile_required"
+                            ):
+                                if self._v7_recovery is not None and not any(
+                                    item["task_id"] == outcome["task_id"]
+                                    and item["execution_status"] == "COMPLETED"
+                                    for item in outcomes
+                                ):
+                                    (
+                                        refunds,
+                                        approvals,
+                                    ) = await self._v7_recovery.read_task_refund_and_approval_facts(
+                                        user_id=user_id,
+                                        conversation_id=conversation_id,
+                                        thread_id=thread_id,
+                                        thread_generation=revision,
+                                        task_id=outcome["task_id"],
+                                    )
+                                    if any(
+                                        r["status"] in ("SUCCEEDED", "PENDING") for r in refunds
+                                    ):
+                                        raise RuntimeRequestError("execution_uncertain")
+                                return {**saved, "task_status": TaskStatus.FAILED}
+                except Exception as error:
+                    logger.warning("Outcome read failed category=%s", type(error).__name__)
             self._uncertain.add(thread_id)
             raise RuntimeRequestError("execution_uncertain")
-        saved = snapshot.values
         if not saved:
             return None
         try:
@@ -1242,6 +1754,39 @@ class AgentRuntime:
         scope = record.execution.scope
         work = None
         scope.start_active_period()
+        ctx = record.fencing_context
+        lease_lost = False
+        skip_failure_write = False
+
+        async def failure_code(code):
+            nonlocal skip_failure_write
+            if ctx is None or self._v7_recovery is None:
+                return code
+            try:
+                refunds, _ = await self._v7_recovery.read_task_refund_and_approval_facts(
+                    user_id=ctx.user_id,
+                    conversation_id=ctx.conversation_id,
+                    thread_id=ctx.thread_id,
+                    thread_generation=ctx.thread_generation,
+                    task_id=record.execution.context.task_id,
+                )
+                uncertain = any(r["status"] in ("PENDING", "SUCCEEDED") for r in refunds)
+            except (psycopg.Error, PoolClosed, PoolTimeout, OSError):
+                uncertain = True
+            if uncertain:
+                skip_failure_write = True
+                return "execution_uncertain"
+            return code
+
+        if ctx is not None and self._v7 is not None:
+            current_task = asyncio.current_task()
+
+            def on_lease_lost(error):
+                nonlocal lease_lost
+                lease_lost = True
+                current_task.cancel()
+
+            record.lease_heartbeat = self._v7.start_lease_heartbeat(ctx, on_lost=on_lease_lost)
         try:
             from app.runtime.selection_reservation import SelectionReservation
 
@@ -1265,6 +1810,91 @@ class AgentRuntime:
                 if saved_source is None:
                     raise GraphProtocolError("Selection source checkpoint unavailable")
                 source = source._replace(values=saved_source.checkpoint["channel_values"])
+            commit_hook = None
+            if self._v7 is not None and ctx is not None:
+                summary_loader = verify = None
+                if self._context_manager is not None:
+                    from app.context.models import SessionIdentity
+
+                    identity = SessionIdentity(
+                        user_id=ctx.user_id, conversation_id=ctx.conversation_id
+                    )
+
+                    async def summary_loader(summary_id):
+                        return await self._context_manager.repository.get_summary(
+                            identity, summary_id
+                        )
+
+                    async def verify(ref, history):
+                        return await self._verify_bound_history(
+                            ctx.user_id, ctx.conversation_id, ref, history
+                        )
+
+                await self._v7.bootstrap_legacy_anchor_if_needed(
+                    ctx=ctx,
+                    checkpoint_id=source.config.get("configurable", {}).get("checkpoint_id"),
+                    values=source.values,
+                    summary_loader=summary_loader,
+                    verify_bound_history=verify,
+                )
+                checkpoint_id = source.config.get("configurable", {}).get("checkpoint_id")
+                db_override = await self._v7.get_active_override(
+                    user_id=ctx.user_id,
+                    conversation_id=ctx.conversation_id,
+                    thread_id=ctx.thread_id,
+                    thread_generation=ctx.thread_generation,
+                    task_id=record.execution.context.task_id,
+                )
+                child_override_id = None
+                if source.tasks:
+                    nested = await self._graph.aget_state(
+                        {"configurable": {"thread_id": record.context.thread_id}},
+                        subgraphs=True,
+                    )
+                    pending = list(nested.tasks)
+                    while pending:
+                        child = pending.pop().state
+                        if child is not None and hasattr(child, "values"):
+                            found = child.values.get("active_override_id")
+                            if found and child_override_id and found != child_override_id:
+                                raise GraphProtocolError("Conflicting child override references")
+                            child_override_id = found or child_override_id
+                            pending.extend(child.tasks)
+                anchor = await self._v7.repo.get_active_anchor(
+                    ctx.user_id, ctx.conversation_id, ctx.thread_generation
+                )
+                frontier_hash = anchor["frontier_hash"] if anchor else None
+                root_override_id = source.values.get("active_override_id")
+                if source.values.get("task_id") not in (None, record.execution.context.task_id):
+                    root_override_id = None
+                decision = resolve_override_state(
+                    root_override_id=root_override_id,
+                    child_override_id=child_override_id,
+                    db_override=db_override,
+                    task_id=record.execution.context.task_id,
+                    current_checkpoint_id=checkpoint_id,
+                    current_frontier_hash=frontier_hash,
+                )
+                scope.active_override_id = decision["override_id"]
+                scope.v7_fencing_context = ctx
+                scope.v7_task_id = record.execution.context.task_id
+                if decision["action"] in ("bind", "bind_child"):
+                    await self._bind_active_override(record, checkpoint_id)
+                if isinstance(prepared, dict) and decision["override_id"] is not None:
+                    prepared["active_override_id"] = decision["override_id"]
+                commit_hook = V7RunCommitHook(
+                    self._v7,
+                    self._graph,
+                    ctx,
+                    record.context.run_id,
+                    record.execution.context.task_id,
+                    context_manager=self._context_manager,
+                    adoption_plan=record.execution.context_adoption,
+                    active_override_id=decision["override_id"],
+                    is_reconcile=record.execution.execution_mode == "reconcile",
+                )
+                scope.v7_commit_hook = commit_hook
+                record.execution = replace(record.execution, v7_commit_hook=commit_hook)
             if record.execution.execution_mode != "normal" and source.tasks:
                 child = source.tasks[0].state
                 if child is not None and hasattr(child, "config"):
@@ -1280,7 +1910,8 @@ class AgentRuntime:
                         }
                     )
             is_reconcile = record.execution.execution_mode == "reconcile"
-            await reservation.load(source, reconcile_original=is_reconcile)
+            with fencing_scope(ctx) if ctx is not None else nullcontext():
+                await reservation.load(source, reconcile_original=is_reconcile)
             if reservation.value is not None:
                 scope.adopt_selector_receipts(reservation.value.get("selector_receipts", []))
             scope.selection_reservation = reservation
@@ -1290,9 +1921,10 @@ class AgentRuntime:
                         max(scope.model_usage().model_attempts, reservation.value["attempts"])
                     )
                 )
-                await reservation.begin_existing(
-                    scope.model_usage().model_attempts, reconcile_original=is_reconcile
-                )
+                with fencing_scope(ctx) if ctx is not None else nullcontext():
+                    await reservation.begin_existing(
+                        scope.model_usage().model_attempts, reconcile_original=is_reconcile
+                    )
             if record.execution.stale_context_revision is not None:
                 from app.context.models import SessionIdentity
 
@@ -1316,12 +1948,13 @@ class AgentRuntime:
                     + (remaining if remaining > 0 else self._limits.active_timeout_seconds)
                 )
                 scope.bind_deadline(deadline)
-                result = await self._graph.ainvoke(
-                    prepared,
-                    {"configurable": {"thread_id": record.context.thread_id}},
-                    context=record.execution,
-                    durability="sync",
-                )
+                with fencing_scope(ctx) if ctx is not None else nullcontext():
+                    result = await self._graph.ainvoke(
+                        prepared,
+                        {"configurable": {"thread_id": record.context.thread_id}},
+                        context=record.execution,
+                        durability="sync",
+                    )
                 if result.get("__interrupt__"):
                     await self._finalize_approval_pause(record, result["__interrupt__"])
                     return
@@ -1341,7 +1974,8 @@ class AgentRuntime:
                 if saved_committed is None:
                     raise GraphProtocolError("Selection result checkpoint unavailable")
                 committed = committed._replace(values=saved_committed.checkpoint["channel_values"])
-                await reservation.confirm(committed)
+                with fencing_scope(ctx) if ctx is not None else nullcontext():
+                    await reservation.confirm(committed)
                 status = TaskStatus(result["task_status"])
                 if status not in (
                     TaskStatus.COMPLETED,
@@ -1362,11 +1996,52 @@ class AgentRuntime:
                 record.error = result.get("error")
                 if record.execution.execution_mode in ("resume", "reconcile"):
                     self._uncertain.discard(record.context.thread_id)
-                self._finalize(record)
+                if ctx is not None and status == TaskStatus.NEEDS_INPUT:
+                    await self._bind_active_override(
+                        record, committed.config["configurable"]["checkpoint_id"]
+                    )
+                    await self._v7_suspend(record, "WAITING_INPUT", "needs_input")
+                if commit_hook is not None and status in (
+                    TaskStatus.COMPLETED,
+                    TaskStatus.REJECTED,
+                ):
+                    try:
+                        commit_hook.active_override_id = scope.active_override_id
+                        if commit_hook.active_override_id is not None:
+                            override = await self._v7.get_active_override(
+                                user_id=ctx.user_id,
+                                conversation_id=ctx.conversation_id,
+                                thread_id=ctx.thread_id,
+                                thread_generation=ctx.thread_generation,
+                                task_id=record.execution.context.task_id,
+                            )
+                            if override and override["status"] == "PREPARED":
+                                await self._bind_active_override(
+                                    record, committed.config["configurable"]["checkpoint_id"]
+                                )
+                        await commit_hook.finalize_completion_commit(
+                            result=result,
+                            scope=scope,
+                            status=status,
+                            sources=record.sources,
+                            usage_complete=record.usage_complete,
+                        )
+                    except Exception:
+                        await self._fail_uncertain_v7(
+                            record, "context_commit_pending", reconcilable=True
+                        )
+                        return
+                await self._finalize_v7(record)
+        except (StaleFencingTokenError, GenerationMismatchError, FencingError):
+            lease_lost = True
+            await self._fail_uncertain_v7(record, "run_interrupted")
         except asyncio.CancelledError:
-            self._fail_uncertain(record, "run_interrupted")
+            skip_failure_write = True
+            await self._fail_uncertain_v7(
+                record, "execution_uncertain" if ctx else "run_interrupted"
+            )
         except TimeoutError:
-            self._fail_uncertain(record, "budget_exceeded")
+            await self._fail_uncertain_v7(record, await failure_code("budget_exceeded"))
         except Exception as error:
             logger.error(
                 "Run failed run_id=%s task_id=%s category=%s",
@@ -1374,10 +2049,47 @@ class AgentRuntime:
                 record.execution.context.task_id,
                 type(error).__name__,
             )
-            self._fail_uncertain(record, "agent_execution_failed")
+            await self._fail_uncertain_v7(record, await failure_code("agent_execution_failed"))
         finally:
             if (
+                ctx is not None
+                and record.run_status == RunStatus.FAILED
+                and not lease_lost
+                and not skip_failure_write
+                and not getattr(record, "reconcilable_failure", False)
+            ):
+                try:
+                    await self._v7.mark_outcome_failed(
+                        ctx=ctx,
+                        run_id=record.context.run_id,
+                        error=record.error,
+                        model_call_usage=asdict(scope.model_usage()),
+                        run_usage=asdict(scope.run_usage()),
+                        usage_complete=record.usage_complete,
+                    )
+                    if getattr(scope, "active_override_id", None) is not None:
+                        intent = await self._v7.repo.get_active_intent(
+                            ctx.user_id, ctx.conversation_id, ctx.thread_generation
+                        )
+                        if intent is None:
+                            await self._v7.discard_override(
+                                ctx=ctx,
+                                override_id=scope.active_override_id,
+                                task_id=record.execution.context.task_id,
+                            )
+                except (
+                    StaleFencingTokenError,
+                    GenerationMismatchError,
+                    CasConflictError,
+                    psycopg.Error,
+                    PoolClosed,
+                    PoolTimeout,
+                    OSError,
+                ):
+                    self._uncertain.add(record.context.thread_id)
+            if (
                 self._context_manager
+                and self._v7 is None
                 and record.execution.execution_mode == "normal"
                 and record.execution.allow_context_receipt
             ):
@@ -1397,12 +2109,21 @@ class AgentRuntime:
                 and record.context.thread_id not in self._uncertain
             ):
                 try:
-                    work = await self._maintenance.register(record)
+                    with fencing_scope(ctx) if ctx is not None else nullcontext():
+                        work = await self._maintenance.register(record)
                 except Exception as error:
                     logger.warning(
                         "Context maintenance registration failed category=%s", type(error).__name__
                     )
-            self._release(record.context.thread_id, token)
+            if ctx is not None:
+                cleanup = asyncio.create_task(self._cleanup_v7_lease(record, token))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cleanup.add_done_callback(self._log_cleanup_failure)
+                    raise
+            else:
+                self._release(record.context.thread_id, token)
             if work is not None:
                 self._maintenance.schedule(*work)
 
@@ -1415,7 +2136,7 @@ class AgentRuntime:
             or len(interrupts) != 1
             or not record.execution.scope.finished
         ):
-            self._fail_uncertain(record, "pause_binding_unavailable")
+            await self._fail_uncertain_v7(record, "pause_binding_unavailable")
             return
         interrupt = interrupts[0]
         payload = interrupt.value
@@ -1447,25 +2168,35 @@ class AgentRuntime:
                 )
                 if child_saved is None:
                     raise ValueError("Approval child checkpoint unavailable")
-                await reservation.confirm_pause(
-                    child_saved.checkpoint["channel_values"],
-                    root_checkpoint_id=root_saved.config["configurable"]["checkpoint_id"],
-                )
+                ctx = record.fencing_context
+                with fencing_scope(ctx) if ctx is not None else nullcontext():
+                    await reservation.confirm_pause(
+                        child_saved.checkpoint["channel_values"],
+                        root_checkpoint_id=root_saved.config["configurable"]["checkpoint_id"],
+                    )
             if not inspected.bound:
-                await self._approval_service.bind_interrupt(
-                    approval_id,
-                    InterruptBindingRequest(
-                        inspected.interrupt_id,
-                        inspected.checkpoint_ns,
-                        inspected.checkpoint_id,
-                        approval["subject_digest"],
-                        approval["decision"],
-                    ),
-                )
+                with (
+                    fencing_scope(record.fencing_context)
+                    if record.fencing_context is not None
+                    else nullcontext()
+                ):
+                    await self._approval_service.bind_interrupt(
+                        approval_id,
+                        InterruptBindingRequest(
+                            inspected.interrupt_id,
+                            inspected.checkpoint_ns,
+                            inspected.checkpoint_id,
+                            approval["subject_digest"],
+                            approval["decision"],
+                        ),
+                    )
         except Exception as error:
             logger.warning("Approval pause binding failed category=%s", type(error).__name__)
-            self._fail_uncertain(record, "pause_binding_unavailable")
+            await self._fail_uncertain_v7(record, "pause_binding_unavailable")
             return
+        if record.fencing_context is not None:
+            await self._bind_active_override(record)
+            await self._v7_suspend(record, "WAITING_APPROVAL", "waiting_approval")
         record.task_status = TaskStatus.WAITING_APPROVAL
         record.run_status = RunStatus.WAITING_APPROVAL
         self._publish(
@@ -1477,7 +2208,98 @@ class AgentRuntime:
                 "reason": "waiting_approval",
             },
         )
-        self._finalize(record)
+        await self._finalize_v7(record)
+
+    async def _fail_uncertain_v7(self, record, code, *, reconcilable=False):
+        if self._v7 is None:
+            self._fail_uncertain(record, code)
+            return
+        if record.ended_at is not None:
+            return
+        self._uncertain.add(record.context.thread_id)
+        record.execution.scope.abort_active_period()
+        record.usage_complete = False
+        record.task_status = TaskStatus.FAILED
+        record.run_status = RunStatus.FAILED
+        record.final_answer = None
+        record.sources = []
+        record.error = {"code": code, "message": "Execution requires reconciliation."}
+        record.reconcilable_failure = reconcilable
+        await self._finalize_v7(record)
+
+    async def _finalize_v7(self, record):
+        if self._v7 is None:
+            self._finalize(record)
+            return
+        if record.ended_at is not None:
+            return
+        ctx = record.fencing_context
+        if ctx is not None:
+            try:
+                await self._v7.repo.update_sse_publish_status(
+                    user_id=record.context.user_id,
+                    conversation_id=record.context.conversation_id,
+                    triplet=ctx.triplet,
+                    run_id=record.context.run_id,
+                    target_status="UNKNOWN",
+                    owner_instance_id=ctx.owner_instance_id,
+                )
+            except Exception:
+                record.ended_at = datetime.now(UTC)
+                record.finished_at = time.monotonic()
+                self._prune()
+                return
+            record.sse_publish_status = "UNKNOWN"
+        record.ended_at = datetime.now(UTC)
+        record.finished_at = time.monotonic()
+        self._publish(
+            record, "status", {"run_status": record.run_status, "task_status": record.task_status}
+        )
+        if record.final_answer:
+            self._publish(
+                record, "token", {"content": record.final_answer, "sources": record.sources}
+            )
+        markers = (
+            {"context_commit_status": "PENDING", "reconcilable": True}
+            if record.reconcilable_failure
+            else {}
+        )
+        results = []
+        if record.error:
+            results.append(
+                self._publish(
+                    record,
+                    "error",
+                    {**record.error, "usage_complete": record.usage_complete, **markers},
+                )
+            )
+        results.append(
+            self._publish(
+                record,
+                "done",
+                {"run_status": record.run_status, "task_status": record.task_status, **markers},
+            )
+        )
+        sub = record.subscription
+        final_status = (
+            "ENQUEUED"
+            if results and all(results) and sub is not None and not sub.closed and not sub.slow
+            else "INCOMPLETE"
+        )
+        if ctx is not None:
+            try:
+                await self._v7.repo.update_sse_publish_status(
+                    user_id=record.context.user_id,
+                    conversation_id=record.context.conversation_id,
+                    triplet=ctx.triplet,
+                    run_id=record.context.run_id,
+                    target_status=final_status,
+                    owner_instance_id=ctx.owner_instance_id,
+                )
+                record.sse_publish_status = final_status
+            except Exception:
+                pass
+        self._prune()
 
     def _fail_uncertain(self, record, code):
         if record.ended_at is not None:
@@ -1513,11 +2335,43 @@ class AgentRuntime:
         )
         self._prune()
 
+    async def _cleanup_v7_lease(self, record, token):
+        if record.lease_released:
+            return
+        record.lease_released = True
+        try:
+            try:
+                await self._v7.stop_lease_heartbeat(record.lease_heartbeat)
+            finally:
+                await self._v7.release_lease_safely(record.fencing_context)
+        finally:
+            self._release(record.context.thread_id, token)
+
+    @staticmethod
+    def _log_cleanup_failure(task):
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Lease cleanup failed category=%s", type(task.exception()).__name__)
+
     def _task_done(self, record, token, task):
-        # A task cancelled before its first step never enters _execute's finally.
         if task.cancelled() and record.ended_at is None:
+            if self._v7 is not None:
+
+                async def finalize_and_cleanup():
+                    try:
+                        await self._fail_uncertain_v7(record, "run_interrupted")
+                    finally:
+                        await self._cleanup_v7_lease(record, token)
+
+                cleanup = asyncio.create_task(finalize_and_cleanup())
+                cleanup.add_done_callback(self._log_cleanup_failure)
+                return
             self._fail_uncertain(record, "run_interrupted")
-        self._release(record.context.thread_id, token)
+        if self._v7 is not None and record.fencing_context is not None:
+            if not record.lease_released:
+                cleanup = asyncio.create_task(self._cleanup_v7_lease(record, token))
+                cleanup.add_done_callback(self._log_cleanup_failure)
+        else:
+            self._release(record.context.thread_id, token)
         if not task.cancelled() and task.exception() is not None:
             logger.error("Run cleanup failure category=%s", type(task.exception()).__name__)
 
@@ -1537,8 +2391,9 @@ class AgentRuntime:
 
     def _publish(self, record, kind, data):
         event = self._event(record, kind, data)
-        if record.subscription is not None:
-            record.subscription.publish(event)
+        if record.subscription is None:
+            return False
+        return bool(record.subscription.publish(event))
 
     def _progress(self, record, code):
         if code in ("routing",):
@@ -1625,6 +2480,31 @@ class AgentRuntime:
         return record
 
     async def get_run(self, *, user_id, conversation_id, run_id) -> RunView:
+        if self._v7 is not None:
+            record = self._records.get(run_id)
+            if record is not None:
+                if (record.context.user_id, record.context.conversation_id) != (
+                    user_id,
+                    conversation_id,
+                ):
+                    raise RuntimeRequestError("run_not_found")
+                if (
+                    record.task is not None
+                    and not record.task.done()
+                    and record.ended_at is None
+                    and record.context.thread_id not in self._uncertain
+                    and not record.bypass_memory_cache
+                ):
+                    return self._view(record)
+            try:
+                view = await self._v7.query_run_view(
+                    user_id=user_id, conversation_id=conversation_id, run_id=run_id
+                )
+            except (psycopg.Error, PoolClosed, PoolTimeout):
+                raise RuntimeRequestError("state_unavailable") from None
+            if view is None:
+                raise RuntimeRequestError("run_not_found")
+            return view
         return self._view(
             self._find(user_id=user_id, conversation_id=conversation_id, run_id=run_id)
         )
@@ -1632,6 +2512,32 @@ class AgentRuntime:
     async def subscribe(
         self, *, user_id, conversation_id, run_id, subscription_owner: SubscriptionOwner
     ) -> EventSubscription:
+        if self._v7 is not None:
+            record = self._records.get(run_id)
+            if record is None or (record.context.user_id, record.context.conversation_id) != (
+                user_id,
+                conversation_id,
+            ):
+                try:
+                    outcome = await self._v7.get_run_outcome(
+                        user_id=user_id, conversation_id=conversation_id, run_id=run_id
+                    )
+                except (psycopg.Error, PoolClosed, PoolTimeout):
+                    raise RuntimeRequestError("state_unavailable") from None
+                if outcome is None:
+                    raise RuntimeRequestError("run_not_found")
+                raise RuntimeRequestError(
+                    "subscription_unavailable", status_url=f"/agent/runs/{run_id}/status"
+                )
+            if (
+                record.ended_at is not None
+                or record.reconcilable_failure
+                or record.context.thread_id in self._uncertain
+            ):
+                raise RuntimeRequestError(
+                    "subscription_unavailable", status_url=f"/agent/runs/{run_id}/status"
+                )
+            return self._attach(record, subscription_owner)
         return self._attach(
             self._find(user_id=user_id, conversation_id=conversation_id, run_id=run_id),
             subscription_owner,

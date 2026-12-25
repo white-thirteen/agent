@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from contextlib import ExitStack
 from uuid import NAMESPACE_URL, uuid5
 
 import psycopg
@@ -9,14 +10,18 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
 from app.context.archive_store import canonical, digest, make_segment
+from app.context.builder import render_untrusted_epoch_summary
 from app.context.compaction import SUMMARY_PROMPT_VERSION
 from app.context.manager import select_prefix
 from app.context.models import ContextRevision, PublicInteraction, PublicMessage, SessionIdentity
+from app.infrastructure.fenced_checkpoint import fencing_scope
 from app.runtime.models import TaskStatus
 
 logger = logging.getLogger(__name__)
 POLICY = "context-v2-231"
 BUDGET = "context-v2-231-advisory-v1"
+COMPACT_TRIGGER_PERCENT = 65
+COMPACT_TARGET_PERCENT = 30
 
 
 def interactions(values):
@@ -58,6 +63,63 @@ def interactions(values):
     )
 
 
+def _public_tokens(messages):
+    return count_tokens_approximately(
+        [
+            HumanMessage(content=m.content) if m.role == "user" else AIMessage(content=m.content)
+            for m in messages
+        ]
+    )
+
+
+def _proactive_limit(parts, *, views, parent, retain_recent, max_messages, summary_tokens):
+    """Find the smallest safe prefix that reaches the target, or the best safe reduction."""
+    if not views:
+        return 0
+    messages = [message for part in parts for message in part.messages]
+    history_tokens = _public_tokens(messages)
+    parent_tokens = (
+        count_tokens_approximately(
+            [
+                render_untrusted_epoch_summary(
+                    summary_id=parent.summary_id, summary_text=parent.text, epoch_id=parent.version
+                )
+            ]
+        )
+        if parent
+        else 0
+    )
+    current = history_tokens + parent_tokens
+    if all(100 * (base + current) < COMPACT_TRIGGER_PERCENT * budget for base, budget in views):
+        return 0
+    # Allow for the rendered low-trust envelope as well as the summary output reserve.
+    summary_tokens += count_tokens_approximately(
+        [
+            render_untrusted_epoch_summary(
+                summary_id="00000000-0000-0000-0000-000000000000",
+                summary_text="",
+                epoch_id=parent.version + 1 if parent else 1,
+            )
+        ]
+    )
+    best = 0
+    for limit in range(1, min(max_messages, len(messages)) + 1):
+        selected = select_prefix(parts, retain_recent=retain_recent, max_messages=limit)
+        if len(selected) <= best:
+            continue
+        projected = _public_tokens(messages[len(selected) :]) + summary_tokens
+        if projected >= current or any(
+            100 * (base + projected) >= COMPACT_TRIGGER_PERCENT * budget for base, budget in views
+        ):
+            continue
+        best = len(selected)
+        if all(
+            100 * (base + projected) <= COMPACT_TARGET_PERCENT * budget for base, budget in views
+        ):
+            break
+    return best
+
+
 class ContextMaintenance:
     def __init__(self, runtime, manager, graph, gateway, settings):
         self.runtime, self.manager, self.graph = runtime, manager, graph
@@ -74,7 +136,7 @@ class ContextMaintenance:
             and self.settings.context_model_output_tokens
         )
 
-    async def _source(self, identity, snapshot, *, retain_recent=None):
+    async def _source(self, identity, snapshot, *, retain_recent=None, views=None, work_ids=None):
         values = snapshot.values
         if (
             snapshot.next
@@ -85,29 +147,44 @@ class ContextMaintenance:
         ):
             return None
         parts = interactions(values)
-        selected = select_prefix(
-            parts,
-            retain_recent=(
-                self.settings.context_archive_retain_interactions
-                if retain_recent is None
-                else retain_recent
-            ),
-            max_messages=self.settings.context_archive_segment_messages,
-        )
-        if not selected:
+        if not parts:
             return None
-        checkpoint = snapshot.config["configurable"]["checkpoint_id"]
-        segment_id, segment_hash, _ = make_segment(identity, checkpoint, selected)
-        archive_ref = identity.archive_ref(segment_id)
         base = values.get("context_ref")
         parent = None
-        preceding = []
-        refs = []
         if base:
             parent = await self.manager.repository.get_summary(identity, base["summary_id"])
             revision = await self.manager.repository.get_revision(identity, base["revision"])
             if parent is None or revision is None or revision.summary_id != parent.summary_id:
                 raise ValueError("Base context unavailable")
+        retain = (
+            self.settings.context_archive_retain_interactions
+            if retain_recent is None
+            else retain_recent
+        )
+        limit = self.settings.context_archive_segment_messages
+        if views is not None:
+            limit = _proactive_limit(
+                parts,
+                views=views,
+                parent=parent,
+                retain_recent=retain,
+                max_messages=limit,
+                summary_tokens=self.settings.context_summary_output_tokens,
+            )
+        elif work_ids is not None:
+            # Reproduce only the registered range after restart or a retry.
+            limit = min(limit, len(work_ids) - (len(parent.message_ids) if parent else 0))
+        if limit <= 0:
+            return None
+        selected = select_prefix(parts, retain_recent=retain, max_messages=limit)
+        if not selected:
+            return None
+        checkpoint = snapshot.config["configurable"]["checkpoint_id"]
+        segment_id, segment_hash, _ = make_segment(identity, checkpoint, selected)
+        archive_ref = identity.archive_ref(segment_id)
+        preceding = []
+        refs = []
+        if parent:
             remaining = self.settings.context_archive_read_bytes
             for ref in parent.archive_refs:
                 archive = await self.manager.repository.get(identity, ref)
@@ -148,9 +225,36 @@ class ContextMaintenance:
             or record.context.thread_id in self.runtime._uncertain
         ):
             return None
-        source = await self._source(identity, snapshot)
+        views = None
+        if record.fencing_context is not None:
+            views = [
+                (view["compaction_base_tokens"], view["compaction_input_budget"])
+                for view in record.execution.scope.context_views
+                if "compaction_input_budget" in view
+            ]
+            if not views:
+                return None
+            ref = snapshot.values.get("context_ref")
+            base_revision = ref["revision"] if ref else None
+            if await self.manager.repository.candidate_revision(identity, base_revision):
+                return None
+        source = await self._source(identity, snapshot, views=views)
         if source is None:
             return None
+        checkpoint = source["checkpoint"]
+        if views is not None:
+            # Schema 012 verifies archive references in the maintenance insert.
+            archive = await self.manager.publish(
+                identity,
+                checkpoint,
+                source["parts"],
+                retain_recent=self.settings.context_archive_retain_interactions,
+                max_messages=len(source["selected"]),
+                session_status=TaskStatus(snapshot.values["task_status"]).name,
+            )
+            if archive.archive_ref != source["archive_ref"]:
+                raise ValueError("Archive source changed")
+            checkpoint = archive.source_checkpoint_id
         work_id = str(
             uuid5(
                 NAMESPACE_URL, canonical([identity.model_dump(), source["hash"], POLICY]).decode()
@@ -161,7 +265,7 @@ class ContextMaintenance:
             maintenance_id=work_id,
             source_task_id=record.execution.context.task_id,
             source_run_id=record.context.run_id,
-            source_checkpoint_id=source["checkpoint"],
+            source_checkpoint_id=checkpoint,
             message_ids=source["ids"],
             content_hash=source["hash"],
             policy_version=POLICY,
@@ -230,24 +334,13 @@ class ContextMaintenance:
             or summary.parent_summary_id != parent_id
         ):
             return False
-        async with self.manager.repository.pool.connection() as conn:
-            row = await (
-                await conn.execute(
-                    "UPDATE context_maintenance SET revision=%s "
-                    "WHERE maintenance_id=%s AND user_id=%s AND conversation_id=%s "
-                    "AND source_checkpoint_id=%s AND status='SUCCEEDED' AND summary_id=%s "
-                    "AND revision IS NULL RETURNING revision",
-                    (
-                        version,
-                        work["maintenance_id"],
-                        identity.user_id,
-                        identity.conversation_id,
-                        work["source_checkpoint_id"],
-                        work["summary_id"],
-                    ),
-                )
-            ).fetchone()
-        return row is not None
+        return await self.manager.repository.link_maintenance_revision(
+            identity,
+            work["maintenance_id"],
+            work["source_checkpoint_id"],
+            work["summary_id"],
+            version,
+        )
 
     async def resume_pending(self):
         if not self.enabled or self.stopping:
@@ -297,6 +390,8 @@ class ContextMaintenance:
 
     async def _run(self, work_id, thread_id):
         token = None
+        lease = heartbeat = None
+        scope = ExitStack()
         # Only this integration's budget version uses this advisory lock. Its
         # release proves the former executor for that work is no longer alive.
         try:
@@ -325,6 +420,20 @@ class ContextMaintenance:
                         return
                     if work["revision"] is not None:
                         return
+                    if self.runtime._v7 is not None:
+                        # A background candidate owns a fresh lease, never the finished Run's.
+                        lease = await self.runtime._v7_acquire(
+                            work["user_id"], work["conversation_id"], thread_id
+                        )
+                        scope.enter_context(fencing_scope(lease))
+                        task = asyncio.current_task()
+                        heartbeat = self.runtime._v7.start_lease_heartbeat(
+                            lease, on_lost=lambda _: task.cancel()
+                        )
+                        await self.runtime._v7_check_admission_gates(lease, check_outcomes=True)
+                        work = await self.manager.repository.maintenance(work_id)
+                        if work is None or work["revision"] is not None:
+                            return
                     if work["status"] == "RUNNING":
                         await self.manager.repository.interrupt_maintenance(work_id)
                         work = await self.manager.repository.maintenance(work_id)
@@ -362,7 +471,9 @@ class ContextMaintenance:
                         identity.conversation_id,
                     ):
                         return
-                    prepared = await self._source(identity, source)
+                    prepared = await self._source(
+                        identity, source, work_ids=tuple(work["message_ids"])
+                    )
                     if (
                         prepared is None
                         or prepared["checkpoint"] != work["source_checkpoint_id"]
@@ -375,6 +486,12 @@ class ContextMaintenance:
                     # this association does not publish, apply, or invoke a model.
                     if await self._repair_published_receipt(identity, work, prepared):
                         return
+                    if lease is not None:
+                        ref = prepared["base"]
+                        if await self.manager.repository.candidate_revision(
+                            identity, ref["revision"] if ref else None
+                        ):
+                            return
                     old_messages = source.values.get("messages", [])
                     if (
                         latest.values.get("messages", [])[: len(old_messages)] != old_messages
@@ -391,7 +508,7 @@ class ContextMaintenance:
                         prepared["checkpoint"],
                         prepared["parts"],
                         retain_recent=self.settings.context_archive_retain_interactions,
-                        max_messages=self.settings.context_archive_segment_messages,
+                        max_messages=len(prepared["selected"]),
                         session_status=TaskStatus(source.values["task_status"]).name,
                     )
                     if archive.archive_ref != prepared["archive_ref"]:
@@ -442,18 +559,23 @@ class ContextMaintenance:
                     )
                     if published.status not in {"PUBLISHED", "APPLIED"}:
                         return
-                    async with self.manager.repository.pool.connection() as receipt:
-                        await receipt.execute(
-                            "UPDATE context_maintenance SET revision=%s "
-                            "WHERE maintenance_id=%s AND status='SUCCEEDED' AND summary_id=%s",
-                            (version, work_id, summary.summary_id),
-                        )
-                finally:
-                    if token is not None:
-                        self.runtime._release(thread_id, token)
-                    await conn.execute(
-                        "SELECT pg_advisory_unlock(hashtextextended(%s, 231))", (work_id,)
+                    await self.manager.repository.link_maintenance_revision(
+                        identity, work_id, prepared["checkpoint"], summary.summary_id, version
                     )
+                finally:
+                    try:
+                        scope.close()
+                        if lease is not None:
+                            try:
+                                await self.runtime._v7.stop_lease_heartbeat(heartbeat)
+                            finally:
+                                await self.runtime._v7.release_lease_safely(lease)
+                    finally:
+                        if token is not None:
+                            self.runtime._release(thread_id, token)
+                        await conn.execute(
+                            "SELECT pg_advisory_unlock(hashtextextended(%s, 231))", (work_id,)
+                        )
         except Exception as error:
             import traceback
 

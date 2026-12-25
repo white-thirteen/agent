@@ -7,7 +7,7 @@ This gateway owns neither Run timing nor tool execution and keeps no request sta
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -55,6 +55,11 @@ class ModelCallContext:
     node_id: str | None = None
     prompt_profile: object | None = None
     trusted_context: object | None = None
+    context_epoch: int | None = None
+    context_ref: Mapping[str, object] | None = None
+    adoption_status: Literal["none", "planned", "adopted", "override_active"] | None = None
+    active_override_id: str | None = None
+    current_override_id: Callable[[], str | None] | None = None
 
     def __post_init__(self):
         if self.reserved_attempts < 0 or (
@@ -127,6 +132,21 @@ def _token_usage(message: AIMessage | None) -> UsageReport:
     return UsageReport(*values, status="known" if all(v is not None for v in values) else "unknown")
 
 
+def _provider_cache_tokens(message: AIMessage | None) -> tuple[int, int, int] | None:
+    """Read the provider's reported input split without inferring missing counts."""
+    tokens = message.response_metadata.get("token_usage") if message is not None else None
+    if not isinstance(tokens, Mapping):
+        return None
+    hit = tokens.get("prompt_cache_hit_tokens")
+    miss = tokens.get("prompt_cache_miss_tokens")
+    total = tokens.get("prompt_tokens")
+    if any(type(count) is not int or count < 0 for count in (hit, miss, total)):
+        return None
+    if hit + miss == total:
+        return hit, miss, total
+    return None
+
+
 def _sum_usage(reports: list[UsageReport]) -> UsageReport:
     totals = []
     for field in ("input_tokens", "output_tokens", "total_tokens"):
@@ -151,6 +171,61 @@ def _resolve_model_identity(model) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+_SAFE_METADATA_KEYS = (
+    "node_id",
+    "node_profile_version",
+    "history_scope",
+    "static_prefix_hash",
+    "static_binding_hash",
+    "user_context_hash",
+    "input_hash",
+    "history_frontier_hash",
+    "history_frontier_version",
+    "context_epoch",
+    "context_ref",
+    "adoption_status",
+    "active_override_id",
+    "has_epoch_summary",
+    "epoch_summary_id",
+    "history_interaction_count",
+    "history_message_count",
+    "context_boundary",
+    "input_tokens",
+    "count_status",
+    "count_method",
+)
+_BOUNDARY_KEYS = (
+    "static_system_messages",
+    "has_trusted_context",
+    "has_epoch_summary",
+    "history_interaction_count",
+    "history_messages",
+    "dynamic_tail_messages",
+    "total_messages",
+)
+
+
+def _safe_langsmith_context_metadata(view: Mapping[str, object]) -> dict[str, object]:
+    """Attach only approved, content-free context observations to a trace."""
+    from app.runtime.context import sanitize_context_ref
+
+    result = {key: view[key] for key in _SAFE_METADATA_KEYS if key in view}
+    if "context_ref" in result:
+        result["context_ref"] = sanitize_context_ref(result["context_ref"])
+    if "context_boundary" in result:
+        boundary = result["context_boundary"]
+        result["context_boundary"] = (
+            {
+                key: boundary[key]
+                for key in _BOUNDARY_KEYS
+                if key in boundary and type(boundary[key]) in (int, bool)
+            }
+            if isinstance(boundary, Mapping)
+            else None
+        )
+    return result
 
 
 class ModelGateway:
@@ -195,7 +270,7 @@ class ModelGateway:
         max_output_tokens: int | None = None,
         temperature: float | None = None,
     ):
-        from langchain_core.messages import SystemMessage
+        from langchain_core.messages import HumanMessage, SystemMessage
         from langchain_core.messages.utils import count_tokens_approximately
 
         from app.context.builder import (
@@ -204,6 +279,7 @@ class ModelGateway:
             ContextHistoryBudgetExceeded,
             assemble_messages,
         )
+        from app.context.frontier import compute_history_frontier
         from app.context.profiles import (
             TrustedContext,
             build_binding_payload,
@@ -212,6 +288,7 @@ class ModelGateway:
             compute_static_binding_hash,
             compute_user_context_hash,
         )
+        from app.runtime.context import sanitize_context_ref
 
         if context.trusted_context is not None and not isinstance(
             context.trusted_context, TrustedContext
@@ -223,10 +300,31 @@ class ModelGateway:
             profile = self.resolve_prompt_profile(context.node_id)
 
         effective_history = (
-            ()
-            if profile is not None and profile.history_scope == "none"
-            else context.history
+            () if profile is not None and profile.history_scope == "none" else context.history
         )
+        sanitized_ref = sanitize_context_ref(context.context_ref)
+
+        def summary_parts(history):
+            if history and len(history[0]) == 1:
+                first = history[0][0]
+                if (
+                    isinstance(first, HumanMessage)
+                    and isinstance(first.id, str)
+                    and first.id.startswith("summary:")
+                ):
+                    return first.id[len("summary:") :], first.content, history[1:]
+            return None, None, history
+
+        def render_epoch(history):
+            summary_id, _, _ = summary_parts(history)
+            if context.context_epoch is None or summary_id is None:
+                return None
+            if sanitized_ref and sanitized_ref["summary_id"] == summary_id:
+                return sanitized_ref["revision"]
+            return context.context_epoch if context.context_epoch >= 1 else 1
+
+        compacted = False
+        compacted_history = ()
         model_name = _resolve_model_identity(self._model)
         binding = build_binding_payload(
             model_profile=profile.model_profile if profile is not None else None,
@@ -263,6 +361,7 @@ class ModelGateway:
                 mandatory=messages,
                 history=effective_history,
                 trusted_context=context.trusted_context,
+                epoch_id=render_epoch(effective_history),
             )
             history_ids = [m.id for interaction in effective_history for m in interaction if m.id]
             input_tokens = None
@@ -284,6 +383,7 @@ class ModelGateway:
                     output_tokens=self._output_reserve,
                     trusted_context=context.trusted_context,
                     binding=binding,
+                    epoch_id=render_epoch(history),
                 )
 
             try:
@@ -296,6 +396,7 @@ class ModelGateway:
                         usage=UsageReport(None, None, None, "unknown"),
                     ) from None
                 compacted_history = await context.on_compact(context)
+                compacted = True
                 try:
                     result = build(compacted_history)
                 except ContextBudgetExceeded:
@@ -317,7 +418,76 @@ class ModelGateway:
             count_method = result.count_method
             input_hash = result.input_hash
 
+        consumes_history = not context.prevalidated_summary and not (
+            profile is not None and profile.history_scope == "none"
+        )
+        included_history = (
+            (compacted_history if compacted else effective_history) if consumes_history else ()
+        )
+        summary_id, summary_text, regular = summary_parts(included_history)
+        has_summary = summary_id is not None
+        if not consumes_history:
+            observed_epoch = context.context_epoch
+        elif has_summary:
+            observed_epoch = (
+                sanitized_ref["revision"]
+                if sanitized_ref and sanitized_ref["summary_id"] == summary_id
+                else context.context_epoch
+                if isinstance(context.context_epoch, int) and context.context_epoch >= 1
+                else 1
+            )
+        else:
+            observed_epoch = 0
+        frontier_hash = frontier_version = None
+        if consumes_history:
+            try:
+                frontier = compute_history_frontier(
+                    regular,
+                    epoch_id=observed_epoch,
+                    summary_id=summary_id,
+                    summary_text=summary_text,
+                )
+                frontier_hash, frontier_version = frontier.frontier_hash, frontier.version
+            except (ValueError, TypeError):
+                pass
+        override_id = (
+            context.current_override_id() if context.current_override_id else None
+        ) or context.active_override_id
+        status = (
+            "override_active"
+            if compacted or override_id is not None
+            else context.adoption_status
+            if context.adoption_status is not None
+            else "adopted"
+            if sanitized_ref is not None or has_summary
+            else "none"
+        )
+        has_sys = bool(final_messages and isinstance(final_messages[0], SystemMessage))
+        history_msg_count = sum(len(group) for group in regular)
+        boundary = {
+            "static_system_messages": 1 if has_sys else 0,
+            "has_trusted_context": bool(
+                context.trusted_context is not None
+                and context.trusted_context.has_dynamic_payload()
+            ),
+            "has_epoch_summary": has_summary,
+            "history_interaction_count": len(regular),
+            "history_messages": history_msg_count,
+            "dynamic_tail_messages": max(0, len(messages) - (1 if has_sys else 0)),
+            "total_messages": len(final_messages),
+        }
         view: dict[str, object] = {
+            "history_frontier_hash": frontier_hash,
+            "history_frontier_version": frontier_version,
+            "context_epoch": observed_epoch,
+            "context_ref": sanitized_ref,
+            "adoption_status": status,
+            "active_override_id": override_id,
+            "has_epoch_summary": has_summary,
+            "epoch_summary_id": summary_id,
+            "history_interaction_count": len(regular),
+            "history_message_count": history_msg_count,
+            "context_boundary": boundary,
             "input_hash": input_hash,
             "static_binding_hash": compute_static_binding_hash(
                 model_profile=profile.model_profile if profile is not None else None,
@@ -369,6 +539,9 @@ class ModelGateway:
                     "history_scope": profile.history_scope,
                 }
             )
+        if consumes_history and count_status == "estimated":
+            view["compaction_base_tokens"] = result.stable_input_tokens
+            view["compaction_input_budget"] = self._context_window - self._output_reserve
         return final_messages, view
 
     async def invoke(
@@ -548,16 +721,20 @@ class ModelGateway:
                     else self._limits.timeout_seconds
                 )
                 async with asyncio.timeout(timeout_seconds):
-                    if (
-                        not maintenance
-                        and not view_emitted
-                        and context_view is not None
-                        and context.on_context_view is not None
-                    ):
-                        context.on_context_view(context_view)
+                    if not maintenance and not view_emitted and context_view is not None:
+                        if context.on_context_view is not None:
+                            context.on_context_view(context_view)
+                        try:
+                            from langsmith.run_helpers import get_current_run_tree
+
+                            if rt := get_current_run_tree():
+                                rt.metadata.update(_safe_langsmith_context_metadata(context_view))
+                        except Exception:
+                            pass
                         view_emitted = True
                     if not maintenance and context.on_provider_call is not None:
                         context.on_provider_call()
+                    provider_started = time.monotonic()
                     output = await runnable.ainvoke(messages)
             except (TimeoutError, openai.APIError) as error:
                 reports.append(_token_usage(None))
@@ -588,7 +765,30 @@ class ModelGateway:
                 ) from None
 
             message = output.get("raw") if structured else output
-            reports.append(_token_usage(message if isinstance(message, AIMessage) else None))
+            raw_message = message if isinstance(message, AIMessage) else None
+            report = _token_usage(raw_message)
+            reports.append(report)
+            cache_tokens = _provider_cache_tokens(raw_message)
+            if cache_tokens is not None:
+                if maintenance:
+                    association = ("maintenance_id", context.maintenance_id, "maintenance", None)
+                else:
+                    association = (
+                        "run_id",
+                        context.run_id,
+                        context.agent_type.value,
+                        (context_view or {}).get("node_id", context.node_id),
+                    )
+                logger.info(
+                    "Model cache usage %s=%s agent=%s node=%s attempt=%s "
+                    "cache_hit_tokens=%s cache_miss_tokens=%s input_tokens=%s "
+                    "output_tokens=%s elapsed_ms=%.1f",
+                    *association,
+                    current.model_attempts,
+                    *cache_tokens,
+                    report.output_tokens if type(report.output_tokens) is int else None,
+                    (time.monotonic() - provider_started) * 1000,
+                )
             if maintenance:
                 await context.budget.record_attempt(context.maintenance_id, attempt_id, reports[-1])
             parsed = output.get("parsed") if structured else None

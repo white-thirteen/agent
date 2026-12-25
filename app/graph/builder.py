@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agents.types import AgentType
 from app.graph.nodes.clarification import clarification_node
+from app.graph.nodes.confirm_adoption import confirm_adoption_node
 from app.graph.nodes.response import response_node
 from app.graph.nodes.result_aggregator import result_aggregator_node
 from app.graph.nodes.run_finish import run_finish_node
@@ -22,6 +23,7 @@ def build_supervisor_graph(*, gateway, specialists: Mapping, checkpointer, memor
         raise ValueError("Exactly the three specialist graphs must be injected")
     graph = StateGraph(AgentState, context_schema=RunExecutionContext)
     graph.add_node("supervisor", make_supervisor_node(gateway))
+    graph.add_node("confirm_adoption", confirm_adoption_node)
     graph.add_node("clarification", clarification_node)
     graph.add_node("result_aggregator", result_aggregator_node)
     graph.add_node("response", response_node)
@@ -36,7 +38,8 @@ def build_supervisor_graph(*, gateway, specialists: Mapping, checkpointer, memor
         )
         graph.add_conditional_edges(role.value, route_after_specialist)
     graph.add_edge(START, "supervisor")
-    graph.add_conditional_edges("supervisor", route_after_supervisor)
+    graph.add_edge("supervisor", "confirm_adoption")
+    graph.add_conditional_edges("confirm_adoption", route_after_supervisor)
     graph.add_edge("clarification", "response")
     graph.add_edge("result_aggregator", "response")
     graph.add_edge("response", "run_finish")

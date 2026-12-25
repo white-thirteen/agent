@@ -56,6 +56,15 @@ class ToolPolicy:
             ):
                 return deny("invalid_tool_arguments", args)
             return PolicyEvaluation(PolicyDecision.ALLOW, "allowed", "Tool call allowed.", args)
+        if getattr(context, "execution_mode", "normal") == "reconcile" and (
+            meta.has_business_side_effects
+            or not meta.read_only
+            or meta.name in {
+                "refund_order", "prepare_refund_application", "register_refund_approval",
+                "close_refund_application", "write_preferences",
+            }
+        ):
+            return deny("reconcile_read_only")
         if meta.name == "read_preferences" and "memory:read" not in context.permission_scopes:
             return deny("memory_scope_denied")
         if not meta.enabled or (meta.name, meta.version) not in context.allowed_tools:

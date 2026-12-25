@@ -26,6 +26,36 @@ class EmptySessionPool:
         return []
 
 
+def wire_in_memory_runtime(monkeypatch, module, events):
+    """Keep the lifespan test local while observing V7 pool ownership and injection."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    class V7Pool:
+        def __init__(self, **kwargs):
+            self.opened = False
+
+        async def open(self):
+            self.opened = True
+
+        async def wait(self, *, timeout):
+            assert self.opened
+
+        async def close(self):
+            events.append("v7_pool_closed")
+
+    original = module.AgentRuntime
+
+    def runtime(graph, *, v7_repository, owner_instance_id, **kwargs):
+        if graph is not None:
+            assert isinstance(v7_repository.pool, V7Pool)
+            assert owner_instance_id
+        return original(graph, **kwargs)
+
+    monkeypatch.setattr(module, "AsyncConnectionPool", V7Pool)
+    monkeypatch.setattr(module, "FencedPostgresSaver", lambda *a, **kw: InMemorySaver())
+    monkeypatch.setattr(module, "AgentRuntime", runtime)
+
+
 async def test_model_transports_close_on_success_and_initialization_failure(monkeypatch):
     import app.infrastructure.model as module
 
@@ -90,7 +120,7 @@ def test_lifespan_closes_pool_when_later_resource_fails(monkeypatch):
 
     pool = Pool()
 
-    async def opened(settings):
+    async def opened(settings, **kwargs):
         return pool
 
     @asynccontextmanager
@@ -99,7 +129,7 @@ def test_lifespan_closes_pool_when_later_resource_fails(monkeypatch):
         yield
 
     monkeypatch.setattr(module, "open_pool", opened)
-    monkeypatch.setattr(module, "open_checkpoint_pool", opened)
+    monkeypatch.setattr(module, "open_fenced_checkpoint_pool", opened)
     monkeypatch.setattr(module, "model_resources", failed)
     settings = Settings(
         _env_file=None,
@@ -115,7 +145,6 @@ def test_lifespan_closes_pool_when_later_resource_fails(monkeypatch):
 async def test_shutdown_settles_execution_before_model_and_pool_close(monkeypatch):
     import asyncio
 
-    from langgraph.checkpoint.memory import InMemorySaver
     from runtime_support import ControlledModel, MemorySessions, clarify, context
 
     import app.main as module
@@ -164,11 +193,12 @@ async def test_shutdown_settles_execution_before_model_and_pool_close(monkeypatc
         async def close(self):
             events.append("checkpoint_closed")
 
-    async def checkpoint_opened(settings):
+    async def checkpoint_opened(settings, *, verify_setup):
+        assert verify_setup
         return CheckpointPool()
 
-    monkeypatch.setattr(module, "open_checkpoint_pool", checkpoint_opened)
-    monkeypatch.setattr(module, "AsyncPostgresSaver", lambda pool, **kwargs: InMemorySaver())
+    monkeypatch.setattr(module, "open_fenced_checkpoint_pool", checkpoint_opened)
+    wire_in_memory_runtime(monkeypatch, module, events)
     monkeypatch.setattr(module, "model_resources", controlled_resources)
 
     @asynccontextmanager
@@ -217,6 +247,7 @@ async def test_shutdown_settles_execution_before_model_and_pool_close(monkeypatc
     assert events == [
         "embedding_opened",
         "store_opened",
+        "v7_pool_closed",
         "store_closed",
         "embedding_closed",
         "runtime_settled",
@@ -250,7 +281,6 @@ def test_pool_log_filter_is_installed_outside_lifespan_and_hides_driver_detail()
 async def test_assembly_optional_failures_and_partial_cleanup(monkeypatch, failure):
     """Actual builders/registry run once; failed optional resources do not disable orders."""
     import httpx
-    from langgraph.checkpoint.memory import InMemorySaver
 
     import app.main as module
     from app.knowledge.models import KnowledgeError
@@ -269,7 +299,8 @@ async def test_assembly_optional_failures_and_partial_cleanup(monkeypatch, failu
             raise DatabaseUnavailableError("private DSN must never escape")
         return Pool("database")
 
-    async def checkpoint(settings):
+    async def checkpoint(settings, *, verify_setup):
+        assert verify_setup
         if failure == "checkpoint":
             raise DatabaseUnavailableError("private DSN must never escape")
         return Pool("checkpoint")
@@ -318,12 +349,12 @@ async def test_assembly_optional_failures_and_partial_cleanup(monkeypatch, failu
         return original(**kwargs)
 
     monkeypatch.setattr(module, "open_pool", database)
-    monkeypatch.setattr(module, "open_checkpoint_pool", checkpoint)
+    monkeypatch.setattr(module, "open_fenced_checkpoint_pool", checkpoint)
     monkeypatch.setattr(module, "model_resources", model)
     monkeypatch.setattr(module, "create_embeddings", lambda settings: Embeddings())
     monkeypatch.setattr(module, "KnowledgeRepository", Repository)
     monkeypatch.setattr(module, "store_resources", store)
-    monkeypatch.setattr(module, "AsyncPostgresSaver", lambda *args, **kwargs: InMemorySaver())
+    wire_in_memory_runtime(monkeypatch, module, events)
     monkeypatch.setattr(module, "build_supervisor_graph", graph)
     app = create_app(
         Settings(
@@ -371,11 +402,12 @@ async def test_assembly_optional_failures_and_partial_cleanup(monkeypatch, failu
             assert registry.get("write_preferences").metadata.enabled == (failure != "store")
     assert builds.count("model") == 1
     assert builds.count("graph") == (failure not in {"database", "checkpoint"})
-    expected = ["store", "embedding", "model", "checkpoint", "database"]
+    expected = ["v7_pool_closed", "store", "embedding", "model", "checkpoint", "database"]
     if failure == "database":
         expected = ["embedding", "model"]
     elif failure == "checkpoint":
         expected.remove("checkpoint")
+        expected.remove("v7_pool_closed")
     elif failure == "store":
         expected.remove("store")
     assert events == expected

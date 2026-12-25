@@ -113,3 +113,9 @@ class RunRecord:
     sequence: int = 0
     task: "asyncio.Task | None" = None
     subscription: "EventSubscription | None" = None
+    fencing_context: object | None = None
+    lease_heartbeat: object | None = None
+    sse_publish_status: str = "NOT_ATTEMPTED"
+    reconcilable_failure: bool = False
+    bypass_memory_cache: bool = False
+    lease_released: bool = False

@@ -15,14 +15,16 @@ class EventSubscription:
         self.closed = False
         self.slow = False
 
-    def publish(self, event: RuntimeEvent) -> None:
+    def publish(self, event: RuntimeEvent) -> bool:
         if self.closed:
-            return
+            return False
         try:
             self._queue.put_nowait(event)
+            return not self.closed
         except asyncio.QueueFull:
             self.slow = True
             self.close()
+            return False
 
     def close(self) -> None:
         if self.closed:

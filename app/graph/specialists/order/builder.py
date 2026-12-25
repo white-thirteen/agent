@@ -21,7 +21,7 @@ from app.graph.specialists.preferences import (
     read_optional_preferences,
 )
 from app.graph.state import SpecialistState
-from app.runtime.context import RunExecutionContext
+from app.runtime.context import RunExecutionContext, resolve_context_observation
 from app.runtime.model_gateway import ModelCallContext, ModelCallError
 from app.runtime.models import RunUsage
 from app.tools.discovery import get_production_purpose
@@ -265,6 +265,9 @@ def build_order_graph(*, gateway, registry, executor, selector=None):
                     before_attempt=scope.reserve_model_attempt,
                     current_usage=scope.model_usage,
                     trusted_context=build_trusted_context(state, target=spec),
+                    **resolve_context_observation(
+                        runtime.context, state_context_ref=state.get("context_ref")
+                    ),
                 ),
                 model_usage=scope.model_usage(),
                 tools=schemas,

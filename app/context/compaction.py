@@ -95,8 +95,18 @@ class _GatewayModel:
         )
         self.usage = result.model_usage
         self.reports.append(result.usage)
-        if result.message.response_metadata.get("finish_reason") == "length":
+        finish_reason = result.message.response_metadata.get("finish_reason")
+        if finish_reason == "length":
             raise ValueError("Summary output truncated")
+        if finish_reason not in (None, "stop"):
+            raise ValueError("Summary generation did not complete")
+        if (
+            not isinstance(result.message.content, str)
+            or not result.message.content.strip()
+            or result.message.tool_calls
+            or result.message.invalid_tool_calls
+        ):
+            raise ValueError("Summary requires nonempty text")
         return result.message
 
 

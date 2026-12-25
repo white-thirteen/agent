@@ -3,6 +3,98 @@
 from app.context.models import Archive
 
 
+async def _schema12(conn):
+    row = await (
+        await conn.execute("SELECT to_regclass('public.thread_lifecycle_generations') IS NOT NULL")
+    ).fetchone()
+    return row[0]
+
+
+async def _generation(conn, identity, *, write=False):
+    """Resolve a session generation on this connection; None denotes Schema 11."""
+    if not await _schema12(conn):
+        return None
+    from app.context.v7_repository import GenerationMismatchError
+    from app.infrastructure.fenced_checkpoint import get_fencing_context
+
+    ctx = get_fencing_context()
+    if (
+        ctx
+        and ctx.user_id is not None
+        and (ctx.user_id, ctx.conversation_id) != (identity.user_id, identity.conversation_id)
+    ):
+        raise GenerationMismatchError("Session identity mismatch")
+    row = await (
+        await conn.execute(
+            "SELECT g.current_generation,s.thread_id FROM sessions s "
+            "JOIN thread_lifecycle_generations g ON g.thread_id=s.thread_id "
+            "WHERE s.user_id=%s AND s.conversation_id=%s AND g.lifecycle_state='ACTIVE'"
+            + (" FOR SHARE OF s,g" if write or ctx is not None else ""),
+            (identity.user_id, identity.conversation_id),
+        )
+    ).fetchone()
+    if row is None:
+        if ctx is not None:
+            raise GenerationMismatchError("Active session generation unavailable")
+        if write:
+            raise ValueError("Active session generation unavailable")
+        return 0
+    if ctx and (ctx.thread_generation != row[0] or ctx.thread_id != row[1]):
+        raise GenerationMismatchError("Session generation mismatch")
+    return int(row[0])
+
+
+def _where_generation(generation, alias=""):
+    return f" AND {alias}thread_generation={generation}" if generation is not None else ""
+
+
+def _insert_generation(generation):
+    return (",thread_generation", f",{generation}") if generation is not None else ("", "")
+
+
+async def _maintenance_generation(conn, maintenance_id, *, write=False):
+    """Resolve ID-only maintenance calls through the active session generation."""
+    if not await _schema12(conn):
+        return None
+    from app.context.models import SessionIdentity
+    from app.context.v7_repository import GenerationMismatchError
+    from app.infrastructure.fenced_checkpoint import get_fencing_context
+
+    ctx = get_fencing_context()
+    if ctx and ctx.user_id is not None:
+        await _generation(
+            conn,
+            SessionIdentity(user_id=ctx.user_id, conversation_id=ctx.conversation_id),
+            write=write,
+        )
+    row = await (
+        await conn.execute(
+            "SELECT m.user_id,m.conversation_id,m.thread_generation FROM context_maintenance m "
+            "JOIN sessions s ON (s.user_id,s.conversation_id)=(m.user_id,m.conversation_id) "
+            "JOIN thread_lifecycle_generations g ON g.thread_id=s.thread_id "
+            "WHERE m.maintenance_id=%s AND m.thread_generation=g.current_generation "
+            "AND g.lifecycle_state='ACTIVE'",
+            (maintenance_id,),
+        )
+    ).fetchone()
+    if row is None:
+        if ctx is not None:
+            raise GenerationMismatchError("Active session generation unavailable")
+        if write:
+            raise ValueError("Active session generation unavailable")
+        return 0
+    generation = await _generation(
+        conn, SessionIdentity(user_id=row[0], conversation_id=row[1]), write=write
+    )
+    if generation != row[2]:
+        if ctx is not None:
+            raise GenerationMismatchError("Active session generation unavailable")
+        if write:
+            raise ValueError("Active session generation unavailable")
+        return 0
+    return generation
+
+
 class ArchiveRepository:
     def __init__(self, pool):
         self.pool = pool
@@ -26,10 +118,15 @@ class ArchiveRepository:
     async def prepare(self, archive, task_ids):
         identity = archive.identity
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity, write=True)
+            column, value = _insert_generation(generation)
             await conn.execute(
                 "INSERT INTO context_archive(user_id,conversation_id,segment_id,archive_ref,"
-                "message_ids,task_ids,content_hash,source_checkpoint_id,relative_path,status) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'PREPARING') ON CONFLICT DO NOTHING",
+                "message_ids,task_ids,content_hash,source_checkpoint_id,relative_path,status"
+                + column
+                + ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'PREPARING'"
+                + value
+                + ") ON CONFLICT DO NOTHING",
                 (
                     identity.user_id,
                     identity.conversation_id,
@@ -46,7 +143,9 @@ class ArchiveRepository:
                 await conn.execute(
                     "SELECT segment_id,archive_ref,message_ids,content_hash,source_checkpoint_id,"
                     "relative_path,file_hash,status,task_ids FROM context_archive "
-                    "WHERE user_id=%s AND conversation_id=%s AND segment_id=%s FOR UPDATE",
+                    "WHERE user_id=%s AND conversation_id=%s AND segment_id=%s"
+                    + _where_generation(generation)
+                    + " FOR UPDATE",
                     (identity.user_id, identity.conversation_id, archive.segment_id),
                 )
             ).fetchone()
@@ -63,11 +162,14 @@ class ArchiveRepository:
     async def ready(self, archive, file_hash):
         identity = archive.identity
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity, write=True)
             row = await (
                 await conn.execute(
                     "UPDATE context_archive SET status='READY',file_hash=%s "
                     "WHERE user_id=%s AND conversation_id=%s AND segment_id=%s "
-                    "AND content_hash=%s AND (status='PREPARING' OR file_hash=%s) "
+                    "AND content_hash=%s AND (status='PREPARING' OR file_hash=%s)"
+                    + _where_generation(generation)
+                    + " "
                     "RETURNING segment_id,archive_ref,message_ids,content_hash,"
                     "source_checkpoint_id,"
                     "relative_path,file_hash,status",
@@ -86,24 +188,29 @@ class ArchiveRepository:
             return self._archive(identity, row)
 
     async def get(self, identity, archive_ref):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             row = await (
                 await conn.execute(
                     "SELECT segment_id,archive_ref,message_ids,content_hash,source_checkpoint_id,"
                     "relative_path,file_hash,status FROM context_archive "
-                    "WHERE user_id=%s AND conversation_id=%s AND archive_ref=%s AND status='READY'",
+                    "WHERE user_id=%s AND conversation_id=%s AND archive_ref=%s AND status='READY'"
+                    + _where_generation(generation),
                     (identity.user_id, identity.conversation_id, archive_ref),
                 )
             ).fetchone()
             return self._archive(identity, row)
 
     async def candidates(self, identity, *, limit, task_id=None, message_id=None, refs=()):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             rows = await (
                 await conn.execute(
                     "SELECT segment_id,archive_ref,message_ids,content_hash,source_checkpoint_id,"
                     "relative_path,file_hash,status FROM context_archive "
-                    "WHERE user_id=%s AND conversation_id=%s AND status='READY' "
+                    "WHERE user_id=%s AND conversation_id=%s AND status='READY'"
+                    + _where_generation(generation)
+                    + " "
                     "ORDER BY (archive_ref=ANY(%s)) DESC, (%s=ANY(task_ids)) DESC NULLS LAST, "
                     "(%s=ANY(message_ids)) DESC NULLS LAST, ordinal DESC LIMIT %s",
                     (
@@ -119,16 +226,21 @@ class ArchiveRepository:
             return [self._archive(identity, row) for row in rows]
 
     async def neighbors(self, identity, archive_ref, limit):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             rows = await (
                 await conn.execute(
                     "SELECT segment_id,archive_ref,message_ids,content_hash,source_checkpoint_id,"
                     "relative_path,file_hash,status FROM context_archive WHERE user_id=%s "
-                    "AND conversation_id=%s AND status='READY' AND ordinal IN ("
+                    "AND conversation_id=%s AND status='READY'"
+                    + _where_generation(generation)
+                    + " AND ordinal IN ("
                     "SELECT ordinal FROM context_archive WHERE user_id=%s AND conversation_id=%s "
-                    "AND status='READY' AND ordinal < (SELECT ordinal FROM context_archive "
+                    "AND status='READY'"
+                    + _where_generation(generation)
+                    + " AND ordinal < (SELECT ordinal FROM context_archive "
                     "WHERE user_id=%s AND conversation_id=%s AND archive_ref=%s "
-                    "AND status='READY') "
+                    "AND status='READY'" + _where_generation(generation) + ") "
                     "ORDER BY ordinal DESC LIMIT 1) LIMIT %s",
                     (
                         identity.user_id,
@@ -147,6 +259,41 @@ class ArchiveRepository:
 
 class ContextRepository(ArchiveRepository):
     """Persist summaries and reserve each maintenance request before provider I/O."""
+
+    async def _fence_candidate_write(self, conn, identity):
+        from app.context.v7_repository import V7ContextRepository
+        from app.infrastructure.fenced_checkpoint import get_fencing_context
+
+        if ctx := get_fencing_context():
+            await V7ContextRepository(self.pool)._lock_and_verify_writer(
+                conn,
+                user_id=identity.user_id,
+                conversation_id=identity.conversation_id,
+                triplet=ctx.triplet,
+                owner_instance_id=ctx.owner_instance_id,
+            )
+
+    async def link_maintenance_revision(self, identity, work_id, checkpoint, summary_id, version):
+        async with self.pool.connection() as conn, conn.transaction():
+            await self._fence_candidate_write(conn, identity)
+            generation = await _generation(conn, identity, write=True)
+            row = await (
+                await conn.execute(
+                    "UPDATE context_maintenance SET revision=%s "
+                    "WHERE maintenance_id=%s AND user_id=%s AND conversation_id=%s "
+                    "AND source_checkpoint_id=%s AND status='SUCCEEDED' AND summary_id=%s "
+                    "AND revision IS NULL" + _where_generation(generation) + " RETURNING revision",
+                    (
+                        version,
+                        work_id,
+                        identity.user_id,
+                        identity.conversation_id,
+                        checkpoint,
+                        summary_id,
+                    ),
+                )
+            ).fetchone()
+            return row is not None
 
     async def register_maintenance(
         self,
@@ -183,13 +330,17 @@ class ContextRepository(ArchiveRepository):
         if max_output_tokens <= 0 or max_input_tokens <= max_output_tokens:
             raise ValueError("Invalid maintenance token limits")
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity, write=True)
+            column, value = _insert_generation(generation)
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
                     "INSERT INTO context_maintenance (maintenance_id,user_id,conversation_id,"
                     "source_task_id,source_run_id,source_checkpoint_id,message_ids,content_hash,"
                     "policy_version,budget_version,max_input_tokens,max_output_tokens,archive_refs,"
-                    "deadline_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
-                    "clock_timestamp() + interval '30 seconds') ON CONFLICT DO NOTHING",
+                    "deadline_at" + column + ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
+                    "clock_timestamp() + interval '30 seconds'"
+                    + value
+                    + ") ON CONFLICT DO NOTHING",
                     (
                         maintenance_id,
                         identity.user_id,
@@ -209,7 +360,9 @@ class ContextRepository(ArchiveRepository):
                 await cur.execute(
                     "SELECT *, extract(epoch from (deadline_at-clock_timestamp())) AS remaining "
                     "FROM context_maintenance WHERE user_id=%s AND conversation_id=%s "
-                    "AND content_hash=%s AND policy_version=%s FOR UPDATE",
+                    "AND content_hash=%s AND policy_version=%s"
+                    + _where_generation(generation)
+                    + " FOR UPDATE",
                     (identity.user_id, identity.conversation_id, content_hash, policy_version),
                 )
                 work = await cur.fetchone()
@@ -229,10 +382,15 @@ class ContextRepository(ArchiveRepository):
     async def maintenance(self, maintenance_id):
         from psycopg.rows import dict_row
 
-        async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        async with (
+            self.pool.connection() as conn,
+            conn.transaction(),
+            conn.cursor(row_factory=dict_row) as cur,
+        ):
+            generation = await _maintenance_generation(conn, maintenance_id)
             await cur.execute(
                 "SELECT *, extract(epoch from (deadline_at-clock_timestamp())) AS remaining "
-                "FROM context_maintenance WHERE maintenance_id=%s",
+                "FROM context_maintenance WHERE maintenance_id=%s" + _where_generation(generation),
                 (maintenance_id,),
             )
             return await cur.fetchone()
@@ -242,11 +400,14 @@ class ContextRepository(ArchiveRepository):
 
         claim_id = str(uuid4())
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _maintenance_generation(conn, maintenance_id, write=True)
             row = await (
                 await conn.execute(
                     "UPDATE context_maintenance SET status='RUNNING',claim_id=%s "
                     "WHERE maintenance_id=%s AND (status IN ('PENDING','FAILED','INTERRUPTED') "
-                    "OR (status='EXHAUSTED' AND %s)) RETURNING maintenance_id",
+                    "OR (status='EXHAUSTED' AND %s))"
+                    + _where_generation(generation)
+                    + " RETURNING maintenance_id",
                     (claim_id, maintenance_id, allow_exhausted),
                 )
             ).fetchone()
@@ -259,33 +420,48 @@ class ContextRepository(ArchiveRepository):
 
         attempt_id = str(uuid4())
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _maintenance_generation(conn, maintenance_id, write=True)
             row = await (
                 await conn.execute(
                     "UPDATE context_maintenance SET reserved_attempts=reserved_attempts+1,"
                     "status='RUNNING' WHERE maintenance_id=%s AND claim_id=%s "
                     "AND reserved_attempts<2 AND deadline_at>clock_timestamp() "
-                    "AND status='RUNNING' RETURNING maintenance_id",
+                    "AND status='RUNNING'"
+                    + _where_generation(generation)
+                    + (
+                        " RETURNING maintenance_id,user_id,conversation_id,thread_generation"
+                        if generation is not None
+                        else " RETURNING maintenance_id"
+                    ),
                     (maintenance_id, claim_id),
                 )
             ).fetchone()
             if row is None:
                 raise ValueError("Maintenance budget exhausted or unavailable")
-            await conn.execute(
-                "INSERT INTO context_maintenance_attempt(attempt_id,maintenance_id,claim_id,"
-                "status) "
-                "VALUES (%s,%s,%s,'RESERVED')",
-                (attempt_id, maintenance_id, claim_id),
-            )
+            if generation is None:
+                await conn.execute(
+                    "INSERT INTO context_maintenance_attempt(attempt_id,maintenance_id,claim_id,"
+                    "status) VALUES (%s,%s,%s,'RESERVED')",
+                    (attempt_id, maintenance_id, claim_id),
+                )
+            else:
+                await conn.execute(
+                    "INSERT INTO context_maintenance_attempt(attempt_id,maintenance_id,claim_id,"
+                    "status,user_id,conversation_id,thread_generation) "
+                    "VALUES (%s,%s,%s,'RESERVED',%s,%s,%s)",
+                    (attempt_id, maintenance_id, claim_id, row[1], row[2], row[3]),
+                )
         return attempt_id
 
     async def record_attempt(self, maintenance_id, claim_id, attempt_id, usage):
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _maintenance_generation(conn, maintenance_id, write=True)
             row = await (
                 await conn.execute(
                     "UPDATE context_maintenance_attempt SET status='RECORDED',input_tokens=%s,"
                     "output_tokens=%s,total_tokens=%s,usage_status=%s,estimation_method=%s "
                     "WHERE maintenance_id=%s AND claim_id=%s AND attempt_id=%s "
-                    "AND status='RESERVED' "
+                    "AND status='RESERVED'" + _where_generation(generation) + " "
                     "RETURNING attempt_id",
                     (
                         usage.input_tokens,
@@ -306,7 +482,7 @@ class ContextRepository(ArchiveRepository):
                         "estimation_method "
                         "FROM context_maintenance_attempt WHERE maintenance_id=%s "
                         "AND claim_id=%s AND attempt_id=%s "
-                        "AND status='RECORDED'",
+                        "AND status='RECORDED'" + _where_generation(generation),
                         (maintenance_id, claim_id, attempt_id),
                     )
                 ).fetchone()
@@ -322,9 +498,16 @@ class ContextRepository(ArchiveRepository):
     async def attempts(self, maintenance_id):
         from psycopg.rows import dict_row
 
-        async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        async with (
+            self.pool.connection() as conn,
+            conn.transaction(),
+            conn.cursor(row_factory=dict_row) as cur,
+        ):
+            generation = await _maintenance_generation(conn, maintenance_id)
             await cur.execute(
-                "SELECT * FROM context_maintenance_attempt WHERE maintenance_id=%s "
+                "SELECT * FROM context_maintenance_attempt WHERE maintenance_id=%s"
+                + _where_generation(generation)
+                + " "
                 "ORDER BY attempt_id",
                 (maintenance_id,),
             )
@@ -354,9 +537,12 @@ class ContextRepository(ArchiveRepository):
     async def interrupt_maintenance(self, maintenance_id):
         """Call only after exclusive session ownership proves the old executor is gone."""
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _maintenance_generation(conn, maintenance_id, write=True)
             row = await (
                 await conn.execute(
-                    "SELECT status FROM context_maintenance WHERE maintenance_id=%s FOR UPDATE",
+                    "SELECT status FROM context_maintenance WHERE maintenance_id=%s"
+                    + _where_generation(generation)
+                    + " FOR UPDATE",
                     (maintenance_id,),
                 )
             ).fetchone()
@@ -364,30 +550,38 @@ class ContextRepository(ArchiveRepository):
                 return
             await conn.execute(
                 "UPDATE context_maintenance_attempt SET status='INTERRUPTED' "
-                "WHERE maintenance_id=%s AND status='RESERVED'",
+                "WHERE maintenance_id=%s AND status='RESERVED'" + _where_generation(generation),
                 (maintenance_id,),
             )
             await conn.execute(
                 "UPDATE context_maintenance SET status=CASE WHEN reserved_attempts>=2 OR "
                 "deadline_at<=clock_timestamp() THEN 'EXHAUSTED' ELSE 'INTERRUPTED' END, "
                 "claim_id=NULL "
-                "WHERE maintenance_id=%s AND status='RUNNING'",
+                "WHERE maintenance_id=%s AND status='RUNNING'" + _where_generation(generation),
                 (maintenance_id,),
             )
 
     async def finish_maintenance(self, maintenance_id, claim_id, *, summary_id=None):
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _maintenance_generation(conn, maintenance_id, write=True)
             row = await (
                 await conn.execute(
                     "UPDATE context_maintenance SET summary_id=%s, "
                     "status=CASE WHEN %s::text IS NOT NULL "
                     "THEN 'SUCCEEDED' WHEN reserved_attempts>=2 OR deadline_at<=clock_timestamp() "
                     "THEN 'EXHAUSTED' ELSE 'FAILED' END, claim_id=NULL "
-                    "WHERE maintenance_id=%s AND claim_id=%s AND status='RUNNING' "
+                    "WHERE maintenance_id=%s AND claim_id=%s AND status='RUNNING'"
+                    + _where_generation(generation)
+                    + " "
                     "AND (%s::text IS NULL OR EXISTS (SELECT 1 FROM context_summary s "
                     "WHERE s.user_id=context_maintenance.user_id "
                     "AND s.conversation_id=context_maintenance.conversation_id "
-                    "AND s.summary_id=%s AND s.archive_refs=context_maintenance.archive_refs "
+                    + (
+                        "AND s.thread_generation=context_maintenance.thread_generation "
+                        if generation is not None
+                        else ""
+                    )
+                    + "AND s.summary_id=%s AND s.archive_refs=context_maintenance.archive_refs "
                     "AND s.message_ids=context_maintenance.message_ids "
                     "AND s.source_checkpoint_id=context_maintenance.source_checkpoint_id "
                     "AND s.policy_version=context_maintenance.policy_version)) RETURNING status",
@@ -417,13 +611,14 @@ class ContextRepository(ArchiveRepository):
         )
 
     async def get_summary(self, identity, summary_id):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             row = await (
                 await conn.execute(
                     "SELECT summary_id,version,text,archive_refs,message_ids,"
                     "parent_summary_id,input_hash "
                     "FROM context_summary WHERE user_id=%s AND conversation_id=%s "
-                    "AND summary_id=%s",
+                    "AND summary_id=%s" + _where_generation(generation),
                     (identity.user_id, identity.conversation_id, summary_id),
                 )
             ).fetchone()
@@ -440,7 +635,8 @@ class ContextRepository(ArchiveRepository):
         model_version,
         prompt_version,
     ):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             row = await (
                 await conn.execute(
                     "SELECT summary_id,version,text,archive_refs,message_ids,"
@@ -448,7 +644,7 @@ class ContextRepository(ArchiveRepository):
                     "FROM context_summary WHERE user_id=%s AND conversation_id=%s "
                     "AND input_hash=%s "
                     "AND version=%s AND source_checkpoint_id=%s AND policy_version=%s "
-                    "AND model_version=%s AND prompt_version=%s",
+                    "AND model_version=%s AND prompt_version=%s" + _where_generation(generation),
                     (
                         identity.user_id,
                         identity.conversation_id,
@@ -475,13 +671,17 @@ class ContextRepository(ArchiveRepository):
         ):
             raise ValueError("Invalid summary coverage")
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity, write=True)
+            column, value = _insert_generation(generation)
             covered_ids = []
             for ref in summary.archive_refs:
                 row = await (
                     await conn.execute(
                         "SELECT message_ids FROM context_archive WHERE user_id=%s "
                         "AND conversation_id=%s "
-                        "AND archive_ref=%s AND status='READY' FOR SHARE",
+                        "AND archive_ref=%s AND status='READY'"
+                        + _where_generation(generation)
+                        + " FOR SHARE",
                         (identity.user_id, identity.conversation_id, ref),
                     )
                 ).fetchone()
@@ -496,7 +696,9 @@ class ContextRepository(ArchiveRepository):
                 parent = await (
                     await conn.execute(
                         "SELECT version,archive_refs,message_ids FROM context_summary "
-                        "WHERE user_id=%s AND conversation_id=%s AND summary_id=%s FOR SHARE",
+                        "WHERE user_id=%s AND conversation_id=%s AND summary_id=%s"
+                        + _where_generation(generation)
+                        + " FOR SHARE",
                         (identity.user_id, identity.conversation_id, summary.parent_summary_id),
                     )
                 ).fetchone()
@@ -510,8 +712,10 @@ class ContextRepository(ArchiveRepository):
             await conn.execute(
                 "INSERT INTO context_summary(user_id,conversation_id,summary_id,version,text,"
                 "archive_refs,message_ids,parent_summary_id,input_hash,source_checkpoint_id,"
-                "policy_version,model_version,prompt_version) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                "policy_version,model_version,prompt_version" + column + ") "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s"
+                + value
+                + ") ON CONFLICT DO NOTHING",
                 (
                     identity.user_id,
                     identity.conversation_id,
@@ -535,7 +739,7 @@ class ContextRepository(ArchiveRepository):
                     "FROM context_summary WHERE user_id=%s AND conversation_id=%s "
                     "AND input_hash=%s "
                     "AND version=%s AND source_checkpoint_id=%s AND policy_version=%s "
-                    "AND model_version=%s AND prompt_version=%s",
+                    "AND model_version=%s AND prompt_version=%s" + _where_generation(generation),
                     (
                         identity.user_id,
                         identity.conversation_id,
@@ -581,34 +785,40 @@ class ContextRepository(ArchiveRepository):
         )
 
     async def get_revision(self, identity, revision):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             row = await (
                 await conn.execute(
                     "SELECT revision,base_revision,source_checkpoint_id,message_ids,content_hash,"
                     "archive_refs,summary_id,policy_version,model_version,prompt_version,status,"
                     "applied_checkpoint_id FROM context_revision WHERE user_id=%s "
-                    "AND conversation_id=%s AND revision=%s",
+                    "AND conversation_id=%s AND revision=%s" + _where_generation(generation),
                     (identity.user_id, identity.conversation_id, revision),
                 )
             ).fetchone()
         return self._revision(identity, row)
 
     async def candidate_revision(self, identity, base_revision):
-        async with self.pool.connection() as conn:
+        async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
             row = await (
                 await conn.execute(
                     "SELECT revision,base_revision,source_checkpoint_id,message_ids,content_hash,"
                     "archive_refs,summary_id,policy_version,model_version,prompt_version,status,"
                     "applied_checkpoint_id FROM context_revision WHERE user_id=%s "
                     "AND conversation_id=%s AND base_revision IS NOT DISTINCT FROM %s "
-                    "AND status='PUBLISHED' ORDER BY revision LIMIT 1",
+                    "AND status='PUBLISHED'"
+                    + _where_generation(generation)
+                    + " ORDER BY revision LIMIT 1",
                     (identity.user_id, identity.conversation_id, base_revision),
                 )
             ).fetchone()
         return self._revision(identity, row)
 
     @staticmethod
-    async def _validate_base_coverage(conn, identity, base_revision, archive_refs, message_ids):
+    async def _validate_base_coverage(
+        conn, identity, base_revision, archive_refs, message_ids, generation=None
+    ):
         """A replacement summary retains the complete coverage of its bound base."""
         first_summary = None
         visited = set()
@@ -621,8 +831,15 @@ class ContextRepository(ArchiveRepository):
                     "SELECT r.summary_id,r.status,s.archive_refs,s.message_ids,"
                     "r.base_revision,r.message_ids FROM context_revision r JOIN context_summary s "
                     "ON s.user_id=r.user_id AND s.conversation_id=r.conversation_id "
-                    "AND s.summary_id=r.summary_id WHERE r.user_id=%s "
-                    "AND r.conversation_id=%s AND r.revision=%s FOR SHARE OF r,s",
+                    + (
+                        "AND s.thread_generation=r.thread_generation "
+                        if generation is not None
+                        else ""
+                    )
+                    + "AND s.summary_id=r.summary_id WHERE r.user_id=%s "
+                    "AND r.conversation_id=%s AND r.revision=%s"
+                    + _where_generation(generation, "r.")
+                    + " FOR SHARE OF r,s",
                     (identity.user_id, identity.conversation_id, base_revision),
                 )
             ).fetchone()
@@ -644,16 +861,23 @@ class ContextRepository(ArchiveRepository):
     async def validate_revision_base(self, identity, base_revision, summary_id):
         """Recheck persisted associations before handing a candidate to Graph."""
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity)
+            if generation == 0:
+                return None
             row = await (
                 await conn.execute(
                     "SELECT archive_refs,message_ids FROM context_summary WHERE user_id=%s "
-                    "AND conversation_id=%s AND summary_id=%s FOR SHARE",
+                    "AND conversation_id=%s AND summary_id=%s"
+                    + _where_generation(generation)
+                    + " FOR SHARE",
                     (identity.user_id, identity.conversation_id, summary_id),
                 )
             ).fetchone()
             if row is None:
                 raise ValueError("Revision summary unavailable")
-            return await self._validate_base_coverage(conn, identity, base_revision, *row)
+            return await self._validate_base_coverage(
+                conn, identity, base_revision, *row, generation
+            )
 
     async def publish_revision(self, revision, *, archive_hashes):
         """Validate immutable source associations in one transaction before publication."""
@@ -670,11 +894,16 @@ class ContextRepository(ArchiveRepository):
         ):
             raise ValueError("Invalid revision")
         async with self.pool.connection() as conn, conn.transaction():
+            await self._fence_candidate_write(conn, identity)
+            generation = await _generation(conn, identity, write=True)
+            column, value = _insert_generation(generation)
             summary = await (
                 await conn.execute(
                     "SELECT version,archive_refs,message_ids,source_checkpoint_id,policy_version,"
                     "model_version,prompt_version FROM context_summary WHERE user_id=%s "
-                    "AND conversation_id=%s AND summary_id=%s FOR SHARE",
+                    "AND conversation_id=%s AND summary_id=%s"
+                    + _where_generation(generation)
+                    + " FOR SHARE",
                     (identity.user_id, identity.conversation_id, revision.summary_id),
                 )
             ).fetchone()
@@ -693,7 +922,7 @@ class ContextRepository(ArchiveRepository):
             ):
                 raise ValueError("Revision summary association mismatch")
             await self._validate_base_coverage(
-                conn, identity, revision.base_revision, summary[1], summary[2]
+                conn, identity, revision.base_revision, summary[1], summary[2], generation
             )
             ids = []
             for ref, expected_hash in zip(revision.archive_refs, archive_hashes, strict=True):
@@ -701,7 +930,9 @@ class ContextRepository(ArchiveRepository):
                     await conn.execute(
                         "SELECT message_ids,content_hash FROM context_archive WHERE user_id=%s "
                         "AND conversation_id=%s "
-                        "AND archive_ref=%s AND status='READY' FOR SHARE",
+                        "AND archive_ref=%s AND status='READY'"
+                        + _where_generation(generation)
+                        + " FOR SHARE",
                         (identity.user_id, identity.conversation_id, ref),
                     )
                 ).fetchone()
@@ -713,8 +944,10 @@ class ContextRepository(ArchiveRepository):
             await conn.execute(
                 "INSERT INTO context_revision(user_id,conversation_id,revision,base_revision,"
                 "source_checkpoint_id,message_ids,content_hash,archive_refs,summary_id,policy_version,"
-                "model_version,prompt_version,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
-                "'PREPARING') ON CONFLICT DO NOTHING",
+                "model_version,prompt_version,status"
+                + column
+                + ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
+                "'PREPARING'" + value + ") ON CONFLICT DO NOTHING",
                 (
                     identity.user_id,
                     identity.conversation_id,
@@ -736,7 +969,7 @@ class ContextRepository(ArchiveRepository):
                     "archive_refs,summary_id,policy_version,model_version,prompt_version,status,"
                     "applied_checkpoint_id FROM context_revision WHERE user_id=%s "
                     "AND conversation_id=%s "
-                    "AND revision=%s FOR UPDATE",
+                    "AND revision=%s" + _where_generation(generation) + " FOR UPDATE",
                     (identity.user_id, identity.conversation_id, revision.revision),
                 )
             ).fetchone()
@@ -749,7 +982,7 @@ class ContextRepository(ArchiveRepository):
             if current.status == "PREPARING":
                 await conn.execute(
                     "UPDATE context_revision SET status='PUBLISHED' WHERE user_id=%s "
-                    "AND conversation_id=%s AND revision=%s",
+                    "AND conversation_id=%s AND revision=%s" + _where_generation(generation),
                     (identity.user_id, identity.conversation_id, revision.revision),
                 )
                 return current.model_copy(update={"status": "PUBLISHED"})
@@ -759,12 +992,15 @@ class ContextRepository(ArchiveRepository):
         if status not in {"STALE", "APPLIED"} or (status == "APPLIED") != bool(checkpoint_id):
             raise ValueError("Invalid revision receipt")
         async with self.pool.connection() as conn, conn.transaction():
+            generation = await _generation(conn, identity, write=True)
             row = await (
                 await conn.execute(
                     "UPDATE context_revision SET status=%s,applied_checkpoint_id=%s "
                     "WHERE user_id=%s "
                     "AND conversation_id=%s AND revision=%s "
-                    "AND status='PUBLISHED' RETURNING revision",
+                    "AND status='PUBLISHED'"
+                    + _where_generation(generation)
+                    + " RETURNING revision",
                     (status, checkpoint_id, identity.user_id, identity.conversation_id, revision),
                 )
             ).fetchone()
@@ -773,7 +1009,9 @@ class ContextRepository(ArchiveRepository):
                     await conn.execute(
                         "SELECT status,applied_checkpoint_id FROM context_revision "
                         "WHERE user_id=%s "
-                        "AND conversation_id=%s AND revision=%s FOR UPDATE",
+                        "AND conversation_id=%s AND revision=%s"
+                        + _where_generation(generation)
+                        + " FOR UPDATE",
                         (identity.user_id, identity.conversation_id, revision),
                     )
                 ).fetchone()

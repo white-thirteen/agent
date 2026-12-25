@@ -50,11 +50,25 @@ class RuntimeRequestError(PublicError):
             "event_replay_not_supported": (409, "Event replay is not supported. Query run status."),
             "approval_not_found": (404, "Approval was not found."),
             "approval_binding_conflict": (409, "Approval binding requires reconciliation."),
+            "approval_interrupt_conflict": (
+                409, "Approval interrupt conflict requires reconciliation."
+            ),
+            "context_commit_pending": (409, "Context commit is pending reconciliation."),
+            "context_commit_rejected": (
+                409, "Context commit recovery is blocked pending manual reconciliation."
+            ),
+            "subscription_unavailable": (
+                409, "Event subscription is unavailable for this run. Query run status."
+            ),
             "approval_binding_unavailable": (503, "Approval binding is unavailable."),
             "approval_pending": (409, "Approval is still pending."),
             "approval_resume_unavailable": (503, "Approval recovery is unavailable."),
-            "preference_conflict": (409, "Preference operation conflicts with an existing command."),
-            "preference_unresolved": (409, "An earlier preference operation requires reconciliation."),
+            "preference_conflict": (
+                409, "Preference operation conflicts with an existing command."
+            ),
+            "preference_unresolved": (
+                409, "An earlier preference operation requires reconciliation."
+            ),
             "preference_not_found": (404, "Preference operation was not found."),
             "preference_unavailable": (503, "Preference control is unavailable."),
             "preference_scope_denied": (403, "Preference permission is required."),

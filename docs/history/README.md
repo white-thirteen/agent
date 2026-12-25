@@ -2,16 +2,13 @@
 
 归档日期：2026-11-08。此目录保存原电商智能客服项目的九阶段路线图、阶段详细设计及搭建记录，供技术追溯和按需参考，**不作为 Agent Engine Demo V1 的开发依据**。
 
-历史文档内“审核通过”“待开发执行”等状态仅适用于旧项目目标，不表示新 V1 已确认相同需求、已完成实现或通过验收。保留历史正文与原编号，仅修正归档后的相对链接；不得直接按旧任务启动开发。复用技术片段须在当前阶段设计中明确适用范围。
+历史文档中的授权、阶段状态和会话信息仅适用于记录当时。当前工作入口为 [STATE](../STATE.md) 和 [开发文档索引](../README.md)。
 
-## 当前有效入口
+## 交接与审计记录
 
-- [项目定位、架构与V1范围（权威文档）](../v1/agent-engine-demo-plan.md)
-- [唯一有效的V1路线图：六阶段](../v1/development-roadmap.md)
-- [当前代码Graph协议参考](../graph-protocol.md)：保留在docs根目录，不属于历史设计，也不表示目标架构已实现。
-- [项目开发规范](../../AGENTS.md)
-
-新会话依次阅读定位文档、六阶段路线图，按需参考当前Graph协议即可开展Task设计，无需先阅读本目录。
+- [V7-02 及以前的交接状态](state-through-v7-02.md) 保留旧状态页的实施、评估、授权与验收证据入口。
+- 原 `AGENTS.md` 中历史授权和修订记录可用 `git show c088f51:AGENTS.md` 查询。
+- 原子 Agent 宿主与会话记录可用 `git show c088f51:.codex/README.md` 查询。
 
 ## 历史文件
 
@@ -30,5 +27,3 @@
 | [04-4-order-agent-design.md](04-4-order-agent-design.md) | 原OrderAgent查询子图设计 |
 | [04-stage-execution-plan.md](04-stage-execution-plan.md) | 原04开发执行计划 |
 | [codex-session-bridge-design.md](codex-session-bridge-design.md) | 已退役的 Session Bridge 设计 |
-
-本次仅归档Markdown与维护链接，未删除历史资料、修改业务代码或数据库，未运行测试、迁移或模型联调。当前状态：**项目定位与整体路线图已确认，等待逐阶段详细设计。**

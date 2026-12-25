@@ -122,12 +122,18 @@ async def decision(approval_id: UUID, body: DecisionInput, request: Request):
     if service is None:
         raise HTTPException(status_code=503, detail={"code": "approval_unavailable"})
     try:
-        await service.decide(
-            str(approval_id),
+        runtime = request.app.state.agent_runtime
+        kwargs = dict(
             actor=request.app.state.approval_actor_provider.get_actor(),
             decision=body.decision,
             expected_subject_digest=body.subject_digest,
         )
+        if hasattr(runtime, "decide_approval"):
+            await runtime.decide_approval(
+                ApprovalReference(str(approval_id)), service=service, **kwargs
+            )
+        else:
+            await service.decide(str(approval_id), **kwargs)
         row = await service.get(str(approval_id))
     except ApprovalError as error:
         _fail(error)

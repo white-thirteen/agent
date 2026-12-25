@@ -1,6 +1,7 @@
 """Shared preference read behavior, policy boundaries and resource cleanup."""
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -286,7 +287,7 @@ async def test_three_preparation_nodes_share_reader_without_tool_messages(agent,
 
 
 async def test_order_preferences_do_not_change_facts_or_bound_tool_schema():
-    from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
     from test_order_graph import Model, Repository, tool_call
 
     from app.domain.orders import MockOrderService
@@ -321,7 +322,15 @@ async def test_order_preferences_do_not_change_facts_or_bound_tool_schema():
     assert result["result"].facts["order"]["amount"] == "12.50"
     assert "12.50 CNY" in result["result"].summary and "invented" not in result["result"].summary
     assert [s["function"]["name"] for s in model.schemas[0]] == ["get_order"]
-    assert '"answer_language":"en"' in model.messages[0][0].content
+    system, trusted, *_ = model.messages[0]
+    assert isinstance(system, SystemMessage)
+    assert '"answer_language":"en"' not in system.content
+    assert isinstance(trusted, HumanMessage)
+    assert json.loads(trusted.content) == {
+        "context_source": "backend_trusted_context",
+        "preferences": {"answer_language": "en", "answer_style": "concise"},
+        "target": {"kind": "get", "order_id": "one"},
+    }
     assert result["run_usage"]["tool_calls"] == 2
     assert [m.tool_call_id for m in result["messages"] if isinstance(m, ToolMessage)] == ["call-1"]
 

@@ -10,7 +10,7 @@ from app.runtime.context import RunExecutionContext
 from app.runtime.models import TaskStatus
 
 
-def run_finish_node(state: AgentState, runtime: Runtime[RunExecutionContext]):
+async def run_finish_node(state: AgentState, runtime: Runtime[RunExecutionContext]):
     trusted = runtime.context.context
     actual = ExecutionContext(**{field: state[field] for field in ExecutionContext.model_fields})
     if actual != trusted:
@@ -32,7 +32,7 @@ def run_finish_node(state: AgentState, runtime: Runtime[RunExecutionContext]):
         if item["task_id"] == trusted.task_id:
             metadata[message_id] = {**item, "task_status": status.value}
     scope = runtime.context.scope
-    return {
+    node_output = {
         "public_message_metadata": metadata,
         "task_status": status,
         "pending_task": pending,
@@ -46,3 +46,12 @@ def run_finish_node(state: AgentState, runtime: Runtime[RunExecutionContext]):
             else state.get("context_history", [])
         ),
     }
+    if getattr(scope, "active_override_id", None) is not None:
+        node_output["active_override_id"] = scope.active_override_id
+    if runtime.context.v7_commit_hook is not None and status in (
+        TaskStatus.COMPLETED, TaskStatus.REJECTED
+    ):
+        await runtime.context.v7_commit_hook.prepare_completion_commit(
+            state, node_output, sorted(node_output.items()), status
+        )
+    return node_output

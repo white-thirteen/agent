@@ -202,7 +202,5 @@ Copy-Item -LiteralPath .env.example -Destination .env
 
 ## 详细文档导航
 
-- [开发文档总览](docs/README.md) · [当前状态 STATE](docs/STATE.md) · [开发规范 AGENTS.md](AGENTS.md)
-- **V1 基线与验收**：[V1 总览](docs/v1/README.md) · [项目定位与架构方案](docs/v1/agent-engine-demo-plan.md) · [V1 路线图](docs/v1/development-roadmap.md) · [最终验收](docs/v1/v1-06/final-acceptance.md) · [演示步骤](docs/v1/v1-06/demo-walkthrough.md)
-- **V2 演进交付**：[V2 总览](docs/v2/README.md) · [V2-01 混合检索验收](docs/v2/v2-01/v2-01-stage-acceptance.md) · [V2-02 上下文治理交付](docs/v2/v2-02/v2-02-stage-delivery-report.md) · [V2-03 工具渐进式披露交付](docs/v2/v2-03/v2-03-stage-delivery-report.md)
-- **协议参考**：[Graph 协议说明](docs/graph-protocol.md) · [Apifox / OpenAPI 指南](docs/v1/v1-06/apifox-api-guide.md)
+- [当前状态](docs/STATE.md) · [开发文档与验收索引](docs/README.md)
+- [演示步骤](docs/v1/v1-06/demo-walkthrough.md) · [Apifox / OpenAPI 指南](docs/v1/v1-06/apifox-api-guide.md)

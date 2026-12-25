@@ -40,7 +40,7 @@ from app.knowledge.models import (
     canonical,
     digest,
 )
-from app.runtime.context import RunExecutionContext
+from app.runtime.context import RunExecutionContext, resolve_context_observation
 from app.runtime.model_gateway import ModelCallContext, ModelCallError
 from app.tools.discovery import get_production_purpose
 from app.tools.implementations.knowledge import SearchKnowledgeArgs, SourceValidationResult
@@ -224,6 +224,9 @@ def build_knowledge_graph(
                 node_id=node_id,
                 prompt_profile=prompt_profile,
                 trusted_context=trusted_context,
+                **resolve_context_observation(
+                    runtime.context, state_context_ref=state.get("context_ref")
+                ),
             ),
             model_usage=scope.model_usage(),
         )

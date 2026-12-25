@@ -8,7 +8,9 @@ from uuid import UUID
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from app.context.v7_repository import GenerationMismatchError, StaleFencingTokenError
 from app.domain.refunds import application_subject, canonical_digest
+from app.infrastructure.fenced_checkpoint import MissingFencingContextError, get_fencing_context
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,10 +69,54 @@ class ApprovalService:
     def __init__(self, pool):
         self._pool = pool
 
+    @staticmethod
+    async def _lock_and_verify_fencing(cur, *, fencing):
+        # Take the global fencing locks before any business-row lock.
+        await cur.execute(
+            "SELECT current_generation, lifecycle_state FROM thread_lifecycle_generations "
+            "WHERE thread_id=%s FOR SHARE",
+            (fencing.thread_id,),
+        )
+        generation = await cur.fetchone()
+        if (
+            not generation
+            or generation["lifecycle_state"] != "ACTIVE"
+            or (generation["current_generation"] != fencing.thread_generation)
+        ):
+            raise GenerationMismatchError("Approval generation is no longer active")
+        await cur.execute(
+            "SELECT user_id, conversation_id, thread_id FROM sessions "
+            "WHERE user_id=%s AND conversation_id=%s FOR SHARE",
+            (fencing.user_id, fencing.conversation_id),
+        )
+        session = await cur.fetchone()
+        if not session or session["thread_id"] != fencing.thread_id:
+            raise ApprovalError("approval_binding_conflict")
+        await cur.execute(
+            "SELECT owner_instance_id, thread_generation, fencing_token, status, "
+            "lease_expires_at FROM session_leases WHERE thread_id=%s FOR UPDATE",
+            (fencing.thread_id,),
+        )
+        lease = await cur.fetchone()
+        await cur.execute("SELECT clock_timestamp() AS db_now")
+        db_now = (await cur.fetchone())["db_now"]
+        if (
+            not lease
+            or lease["status"] != "ACTIVE"
+            or lease["owner_instance_id"] != fencing.owner_instance_id
+            or lease["thread_generation"] != fencing.thread_generation
+            or lease["fencing_token"] != fencing.fencing_token
+            or lease["lease_expires_at"] <= db_now
+        ):
+            raise StaleFencingTokenError("Approval lease is no longer valid")
+
     async def register_pending(self, *, approval_id, subject):
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    fencing = get_fencing_context()
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(cur, fencing=fencing)
                     await cur.execute(
                         "SELECT order_id,user_id FROM refund_requests WHERE application_id=%s",
                         (UUID(subject["application_id"]),),
@@ -90,6 +136,10 @@ class ApprovalService:
                         (UUID(subject["application_id"]),),
                     )
                     app = await cur.fetchone()
+                    if app and fencing is None and "thread_generation" in app:
+                        raise MissingFencingContextError(
+                            "V7 approval registration requires an active fencing context"
+                        )
                     if app:
                         await cur.execute(
                             "SELECT thread_id FROM sessions "
@@ -108,6 +158,20 @@ class ApprovalService:
                         or app["args_digest"] != canonical_digest(app["canonical_args"])
                     ):
                         raise ApprovalError("approval_subject_mismatch")
+                    if "thread_generation" in app:
+                        fencing = get_fencing_context()
+                        if fencing is not None and (
+                            fencing.user_id,
+                            fencing.conversation_id,
+                            fencing.thread_id,
+                            fencing.thread_generation,
+                        ) != (
+                            app["user_id"],
+                            app["conversation_id"],
+                            app["thread_id"],
+                            app["thread_generation"],
+                        ):
+                            raise ApprovalError("approval_subject_mismatch")
                     digest = canonical_digest(subject)
                     await cur.execute(
                         "SELECT * FROM approvals WHERE application_id=%s FOR UPDATE",
@@ -124,12 +188,30 @@ class ApprovalService:
                         ):
                             raise ApprovalError("approval_subject_mismatch")
                         return existing
-                    await cur.execute(
-                        "INSERT INTO approvals "
-                        "(approval_id,application_id,subject_snapshot,subject_digest) "
-                        "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *",
-                        (UUID(approval_id), app["application_id"], Jsonb(subject), digest),
-                    )
+                    if "thread_generation" in app:
+                        await cur.execute(
+                            "INSERT INTO approvals "
+                            "(approval_id,application_id,user_id,conversation_id,thread_id,"
+                            "thread_generation,subject_snapshot,subject_digest) "
+                            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *",
+                            (
+                                UUID(approval_id),
+                                app["application_id"],
+                                app["user_id"],
+                                app["conversation_id"],
+                                app["thread_id"],
+                                app["thread_generation"],
+                                Jsonb(subject),
+                                digest,
+                            ),
+                        )
+                    else:
+                        await cur.execute(
+                            "INSERT INTO approvals "
+                            "(approval_id,application_id,subject_snapshot,subject_digest) "
+                            "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *",
+                            (UUID(approval_id), app["application_id"], Jsonb(subject), digest),
+                        )
                     row = await cur.fetchone()
                     if not row:
                         await cur.execute(
@@ -152,6 +234,9 @@ class ApprovalService:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    fencing = get_fencing_context()
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(cur, fencing=fencing)
                     await cur.execute(
                         "SELECT * FROM approvals WHERE approval_id=%s FOR UPDATE",
                         (UUID(approval_id),),
@@ -159,6 +244,27 @@ class ApprovalService:
                     row = await cur.fetchone()
                     if not row:
                         raise ApprovalError("approval_not_found")
+                    if fencing is None and "thread_generation" in row:
+                        raise MissingFencingContextError(
+                            "V7 approval binding requires an active fencing context"
+                        )
+                    if (
+                        fencing is not None
+                        and "thread_generation" in row
+                        and (
+                            row["user_id"],
+                            row["conversation_id"],
+                            row["thread_id"],
+                            row["thread_generation"],
+                        )
+                        != (
+                            fencing.user_id,
+                            fencing.conversation_id,
+                            fencing.thread_id,
+                            fencing.thread_generation,
+                        )
+                    ):
+                        raise ApprovalError("approval_binding_conflict")
                     await self._check_subject(cur, row)
                     if (
                         row["subject_digest"] != binding.expected_subject_digest
@@ -188,6 +294,9 @@ class ApprovalService:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    fencing = get_fencing_context()
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(cur, fencing=fencing)
                     await cur.execute(
                         "SELECT * FROM approvals WHERE approval_id=%s FOR UPDATE",
                         (UUID(approval_id),),
@@ -195,6 +304,23 @@ class ApprovalService:
                     row = await cur.fetchone()
                     if not row:
                         raise ApprovalError("approval_not_found")
+                    if "thread_generation" in row:
+                        if fencing is None:
+                            raise MissingFencingContextError(
+                                "V7 approval decision requires an active fencing context"
+                            )
+                        if (
+                            row["user_id"],
+                            row["conversation_id"],
+                            str(row["thread_id"]),
+                            row["thread_generation"],
+                        ) != (
+                            fencing.user_id,
+                            fencing.conversation_id,
+                            str(fencing.thread_id),
+                            fencing.thread_generation,
+                        ):
+                            raise ApprovalError("approval_subject_mismatch")
                     await cur.execute(
                         "SELECT r.*,s.thread_id AS session_thread FROM refund_requests r "
                         "JOIN sessions s ON s.user_id=r.user_id "
@@ -276,6 +402,9 @@ class ApprovalService:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    fencing = get_fencing_context()
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(cur, fencing=fencing)
                     await cur.execute(
                         "SELECT * FROM approvals WHERE approval_id=%s FOR UPDATE",
                         (UUID(approval_id),),
@@ -283,6 +412,23 @@ class ApprovalService:
                     row = await cur.fetchone()
                     if not row:
                         raise ApprovalError("approval_not_found")
+                    if "thread_generation" in row:
+                        if fencing is None:
+                            raise MissingFencingContextError(
+                                "V7 approval resume preparation requires an active fencing context"
+                            )
+                        if (
+                            row["user_id"],
+                            row["conversation_id"],
+                            str(row["thread_id"]),
+                            row["thread_generation"],
+                        ) != (
+                            fencing.user_id,
+                            fencing.conversation_id,
+                            str(fencing.thread_id),
+                            fencing.thread_generation,
+                        ):
+                            raise ApprovalError("approval_binding_conflict")
                     await self._check_subject(cur, row)
                     if (
                         not row["checkpoint_id"]

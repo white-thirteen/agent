@@ -138,6 +138,7 @@ class ResultStatus(StrEnum):
 
 
 class SpecialistInput(GraphContract):
+    active_override_id: Identifier | None = None
     context: ExecutionContext
     task_id: Identifier
     agent_type: AgentType

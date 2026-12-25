@@ -2,14 +2,17 @@
 
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager
+from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from app.agents.types import AgentType
 from app.api.dependencies import resolve_demo_identity
 from app.api.routes import agent, approvals, preferences, workflows
+from app.context.v7_repository import V7ContextRepository
 from app.core.config import Settings, configure_langsmith_env
 from app.core.errors import PublicError
 from app.core.logging import configure_logging
@@ -19,9 +22,10 @@ from app.graph.builder import build_supervisor_graph
 from app.graph.specialists.knowledge.builder import build_knowledge_graph
 from app.graph.specialists.order.builder import build_order_graph
 from app.graph.specialists.refund.builder import build_refund_graph
-from app.infrastructure.checkpoint import checkpoint_serializer, open_checkpoint_pool
+from app.infrastructure.checkpoint import checkpoint_serializer
+from app.infrastructure.fenced_checkpoint import FencedPostgresSaver, open_fenced_checkpoint_pool
 from app.infrastructure.model import model_resources
-from app.infrastructure.postgres import DatabaseUnavailableError, open_pool
+from app.infrastructure.postgres import DatabaseUnavailableError, connection_kwargs, open_pool
 from app.infrastructure.sessions import SessionRepository
 from app.infrastructure.store import store_resources
 from app.knowledge.embedding import create_embeddings
@@ -77,7 +81,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             application.state.checkpoint_pool = None
             if pool:
                 try:
-                    checkpoint_pool = await open_checkpoint_pool(settings)
+                    checkpoint_pool = await open_fenced_checkpoint_pool(settings, verify_setup=True)
                 except DatabaseUnavailableError:
                     application.state.checkpoint_status = "unavailable"
                     logger.warning("Checkpoint resource unavailable; run explicit setup")
@@ -237,7 +241,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             graph = build_supervisor_graph(
                 gateway=gateway,
-                checkpointer=AsyncPostgresSaver(
+                checkpointer=FencedPostgresSaver(
                     application.state.checkpoint_pool, serde=checkpoint_serializer()
                 ),
                 specialists={
@@ -274,7 +278,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # State inspection does not require a configured model or an executable graph.
             gate_graph = build_supervisor_graph(
                 gateway=None,
-                checkpointer=AsyncPostgresSaver(
+                checkpointer=FencedPostgresSaver(
                     application.state.checkpoint_pool, serde=checkpoint_serializer()
                 ),
                 specialists={
@@ -307,8 +311,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if application.state.pool
             else None
         )
+        v7_repository = None
+        if graph is not None:
+            v7_pool = AsyncConnectionPool(
+                open=False,
+                kwargs={
+                    **connection_kwargs(
+                        settings.database_url, settings.database_connect_timeout_seconds
+                    ),
+                    "row_factory": dict_row,
+                    "prepare_threshold": 0,
+                },
+                min_size=settings.database_pool_min_size,
+                max_size=settings.database_pool_max_size,
+                timeout=settings.database_connect_timeout_seconds,
+            )
+            await v7_pool.open()
+            resources.push_async_callback(v7_pool.close)
+            await v7_pool.wait(timeout=settings.database_startup_timeout_seconds)
+            v7_repository = V7ContextRepository(v7_pool)
         runtime = AgentRuntime(
             graph,
+            v7_repository=v7_repository,
+            owner_instance_id=str(uuid4()),
             context_manager=context_manager,
             context_read_bytes=settings.context_archive_read_bytes,
             context_settings=settings,

@@ -29,7 +29,7 @@ from app.graph.specialists.preferences import (
     read_optional_preferences,
 )
 from app.graph.state import SpecialistState
-from app.runtime.context import RunExecutionContext
+from app.runtime.context import RunExecutionContext, resolve_context_observation
 from app.runtime.model_gateway import ModelCallContext, ModelCallError
 from app.tools.discovery import get_production_purpose
 from app.tools.messages import parse_tool_calls, to_tool_message
@@ -129,6 +129,7 @@ def build_refund_graph(
             runtime.context.scope,
             business(state, runtime) if state.get("operation_id") else None,
             binding,
+            execution_mode=runtime.context.execution_mode,
         )
 
     async def invoke_node(state, runtime, name, node, args):
@@ -288,6 +289,9 @@ def build_refund_graph(
                     on_compact=runtime.context.context_compactor,
                     before_attempt=runtime.context.scope.reserve_model_attempt,
                     current_usage=runtime.context.scope.model_usage,
+                    **resolve_context_observation(
+                        runtime.context, state_context_ref=state.get("context_ref")
+                    ),
                     trusted_context=build_trusted_context(
                         state,
                         target={"order_id": state["order_id"]},
@@ -349,6 +353,11 @@ def build_refund_graph(
         }
 
     async def prepare_application(state, runtime):
+        if runtime.context.execution_mode == "reconcile":
+            recovered = guard(state, runtime)
+            if not recovered or recovered.get("outcome") != "completed":
+                raise GraphProtocolError("Refund reconciliation requires a committed result")
+            return recovered
         args = {
             "call_id": state["pending_refund_call"]["call_id"],
             "tool_name": "refund_order",
@@ -372,6 +381,11 @@ def build_refund_graph(
         return usage(runtime)
 
     async def persist_approval(state, runtime):
+        if runtime.context.execution_mode == "reconcile":
+            recovered = guard(state, runtime)
+            if not recovered or recovered.get("outcome") != "completed":
+                raise GraphProtocolError("Refund reconciliation requires a committed result")
+            return recovered
         ctx = runtime.context.context
         subject = {
             "application_id": state["application_id"],
@@ -494,6 +508,10 @@ def build_refund_graph(
 
     async def execute_refund(state, runtime):
         recovered = guard(state, runtime)
+        if runtime.context.execution_mode == "reconcile" and (
+            not recovered or recovered.get("outcome") != "completed"
+        ):
+            raise GraphProtocolError("Refund reconciliation requires a committed result")
         if recovered:
             return recovered
         marker = state.get("prepared_attempt")
@@ -671,6 +689,9 @@ def build_refund_graph(
                     on_compact=runtime.context.context_compactor,
                     before_attempt=runtime.context.scope.reserve_model_attempt,
                     current_usage=runtime.context.scope.model_usage,
+                    **resolve_context_observation(
+                        runtime.context, state_context_ref=state.get("context_ref")
+                    ),
                     trusted_context=build_trusted_context(state, include_preferences=True),
                 ),
                 model_usage=runtime.context.scope.model_usage(),

@@ -25,3 +25,11 @@
 
 # Preserve the full-project integration responses, logs and recorded hashes.
 /docs/integration/2026-11-20/** -text
+
+# Preserve the six V7 frozen SHA-256 inputs on checkout.
+/docs/v7/v7-01-prompt-profile-and-kv-cache-design.md -text
+/docs/v7/v7-03-append-only-history-and-epoch-design.md -text
+/app/context/frontier.py -text
+/app/context/v7_repository.py -text
+/app/infrastructure/fenced_checkpoint.py -text
+/migrations/012_history_frontier_and_fencing.sql -text

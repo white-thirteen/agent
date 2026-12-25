@@ -61,8 +61,19 @@ def known_message(**kwargs):
     )
 
 
-async def test_native_calls_and_structured_raw_usage_are_preserved():
-    message = known_message(tool_calls=[{"name": "lookup", "args": {"id": "1"}, "id": "call-1"}])
+async def test_native_calls_and_structured_raw_usage_are_preserved(caplog):
+    caplog.set_level("INFO", logger="app.runtime.model_gateway")
+    message = known_message(
+        tool_calls=[{"name": "lookup", "args": {"id": "1"}, "id": "call-1"}],
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 3,
+                "prompt_cache_hit_tokens": 0,
+                "prompt_cache_miss_tokens": 3,
+                "ignored": "private-provider-data",
+            },
+        },
+    )
     model = ControlledModel(
         [message, {"raw": message, "parsed": Answer(answer="ok"), "parsing_error": None}]
     )
@@ -79,6 +90,27 @@ async def test_native_calls_and_structured_raw_usage_are_preserved():
     assert second.usage.total_tokens == 5
     assert second.usage.status == "known"
     assert second.model_usage.model_attempts == 2
+    assert caplog.text.count("cache_hit_tokens=0 cache_miss_tokens=3 input_tokens=3") == 2
+    assert "private-provider-data" not in caplog.text
+
+
+@pytest.mark.parametrize("hit", [None, True, 3])
+async def test_missing_or_invalid_cache_counts_are_not_reported(caplog, hit):
+    caplog.set_level("INFO", logger="app.runtime.model_gateway")
+    message = known_message(
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 3,
+                "prompt_cache_hit_tokens": hit,
+                "prompt_cache_miss_tokens": 2,
+            },
+        }
+    )
+    result = await ModelGateway(ControlledModel([message]), ModelCallLimits(1, 1, 0)).invoke(
+        [], context=CONTEXT, model_usage=ModelCallUsage()
+    )
+    assert result.usage.input_tokens == 3
+    assert "Model cache usage" not in caplog.text
 
 
 async def test_retry_consumes_task_budget_and_failed_tokens_remain_unknown():

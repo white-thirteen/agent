@@ -8,6 +8,9 @@ from uuid import UUID
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from app.context.v7_repository import GenerationMismatchError, StaleFencingTokenError
+from app.infrastructure.fenced_checkpoint import MissingFencingContextError, get_fencing_context
+
 
 class RefundRejected(Exception):
     def __init__(self, code: str):
@@ -125,6 +128,54 @@ def _success_result(row):
 
 
 class MockRefundService:
+    @staticmethod
+    async def _lock_and_verify_fencing(cur, *, fencing, user_id, conversation_id, thread_id):
+        if (fencing.user_id, fencing.conversation_id, str(fencing.thread_id)) != (
+            user_id,
+            conversation_id,
+            thread_id,
+        ):
+            raise RefundRejected("refund_context_mismatch")
+        await cur.execute(
+            "SELECT current_generation, lifecycle_state FROM thread_lifecycle_generations "
+            "WHERE thread_id=%s FOR SHARE",
+            (fencing.thread_id,),
+        )
+        generation = await cur.fetchone()
+        if (
+            not generation
+            or generation["lifecycle_state"] != "ACTIVE"
+            or (generation["current_generation"] != fencing.thread_generation)
+        ):
+            raise GenerationMismatchError("Refund generation is no longer active")
+        await cur.execute(
+            "SELECT user_id, conversation_id, thread_id FROM sessions "
+            "WHERE user_id=%s AND conversation_id=%s FOR SHARE",
+            (user_id, conversation_id),
+        )
+        session = await cur.fetchone()
+        if not session or session["thread_id"] != fencing.thread_id:
+            raise RefundRejected("refund_context_mismatch")
+        await cur.execute(
+            "SELECT owner_instance_id, thread_generation, fencing_token, status, "
+            "lease_expires_at FROM session_leases WHERE thread_id=%s FOR UPDATE",
+            (fencing.thread_id,),
+        )
+        lease = await cur.fetchone()
+        await cur.execute("SELECT clock_timestamp() AS db_now")
+        db_now = (await cur.fetchone())["db_now"]
+        if (
+            not lease
+            or lease["status"] != "ACTIVE"
+            or (
+                lease["owner_instance_id"] != fencing.owner_instance_id
+                or lease["thread_generation"] != fencing.thread_generation
+                or lease["fencing_token"] != fencing.fencing_token
+                or lease["lease_expires_at"] <= db_now
+            )
+        ):
+            raise StaleFencingTokenError("Refund lease is no longer valid")
+
     def __init__(self, pool):
         self._pool = pool
 
@@ -211,10 +262,25 @@ class MockRefundService:
             "order_id"
         }:
             raise RefundRejected("refund_call_mismatch")
+        fencing = get_fencing_context()
+        if fencing is not None and (
+            fencing.user_id,
+            fencing.conversation_id,
+            str(fencing.thread_id),
+        ) != (context.user_id, context.conversation_id, context.thread_id):
+            raise RefundRejected("refund_context_mismatch")
         order_id = original_call.canonical_args["order_id"]
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(
+                            cur,
+                            fencing=fencing,
+                            user_id=context.user_id,
+                            conversation_id=context.conversation_id,
+                            thread_id=context.thread_id,
+                        )
                     await cur.execute(
                         "SELECT amount,currency,payment_status,is_refunded FROM demo_orders "
                         "WHERE order_id=%s AND owner_id=%s FOR UPDATE",
@@ -236,6 +302,16 @@ class MockRefundService:
                     )
                     row = await cur.fetchone()
                     if row:
+                        if fencing is None and "thread_generation" in row:
+                            raise MissingFencingContextError(
+                                "V7 refund preparation requires an active fencing context"
+                            )
+                        if (
+                            fencing is not None
+                            and "thread_generation" in row
+                            and row["thread_generation"] != fencing.thread_generation
+                        ):
+                            raise RefundRejected("refund_context_mismatch")
                         _check_context(row, context, order_id)
                         if (
                             row["raw_args"] != original_call.raw_args
@@ -245,31 +321,67 @@ class MockRefundService:
                         return _application_view(row)
                     if order["payment_status"] != "paid" or order["is_refunded"]:
                         raise RefundRejected("refund_not_eligible")
-                    await cur.execute(
-                        "INSERT INTO refund_requests (application_id,operation_id,user_id,"
-                        "conversation_id,thread_id,task_id,workflow_id,order_id,call_id,tool_name,tool_version,"
-                        "raw_args,canonical_args,args_digest,amount,currency) VALUES "
-                        "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                        "ON CONFLICT DO NOTHING RETURNING *",
-                        (
-                            UUID(context.application_id),
-                            UUID(context.operation_id),
-                            context.user_id,
-                            context.conversation_id,
-                            UUID(context.thread_id),
-                            context.task_id,
-                            context.workflow_id,
-                            order_id,
-                            original_call.call_id,
-                            original_call.tool_name,
-                            original_call.tool_version,
-                            Jsonb(original_call.raw_args),
-                            Jsonb(original_call.canonical_args),
-                            canonical_digest(original_call.canonical_args),
-                            order["amount"],
-                            order["currency"],
-                        ),
-                    )
+                    if fencing is not None:
+                        await cur.execute(
+                            "INSERT INTO refund_requests (application_id,operation_id,user_id,"
+                            "conversation_id,thread_id,thread_generation,task_id,workflow_id,order_id,"
+                            "call_id,tool_name,tool_version,raw_args,canonical_args,"
+                            "args_digest,amount,currency) "
+                            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                            "ON CONFLICT DO NOTHING RETURNING *",
+                            (
+                                UUID(context.application_id),
+                                UUID(context.operation_id),
+                                context.user_id,
+                                context.conversation_id,
+                                UUID(context.thread_id),
+                                fencing.thread_generation,
+                                context.task_id,
+                                context.workflow_id,
+                                order_id,
+                                original_call.call_id,
+                                original_call.tool_name,
+                                original_call.tool_version,
+                                Jsonb(original_call.raw_args),
+                                Jsonb(original_call.canonical_args),
+                                canonical_digest(original_call.canonical_args),
+                                order["amount"],
+                                order["currency"],
+                            ),
+                        )
+                    else:
+                        await cur.execute(
+                            "SELECT to_regclass('public.session_leases') IS NOT NULL AS v7"
+                        )
+                        if (await cur.fetchone())["v7"]:
+                            raise MissingFencingContextError(
+                                "V7 refund preparation requires an active fencing context"
+                            )
+                        await cur.execute(
+                            "INSERT INTO refund_requests (application_id,operation_id,user_id,"
+                            "conversation_id,thread_id,task_id,workflow_id,order_id,call_id,tool_name,tool_version,"
+                            "raw_args,canonical_args,args_digest,amount,currency) VALUES "
+                            "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                            "ON CONFLICT DO NOTHING RETURNING *",
+                            (
+                                UUID(context.application_id),
+                                UUID(context.operation_id),
+                                context.user_id,
+                                context.conversation_id,
+                                UUID(context.thread_id),
+                                context.task_id,
+                                context.workflow_id,
+                                order_id,
+                                original_call.call_id,
+                                original_call.tool_name,
+                                original_call.tool_version,
+                                Jsonb(original_call.raw_args),
+                                Jsonb(original_call.canonical_args),
+                                canonical_digest(original_call.canonical_args),
+                                order["amount"],
+                                order["currency"],
+                            ),
+                        )
                     row = await cur.fetchone()
                     if not row:
                         raise RefundRejected("refund_application_conflict")
@@ -309,9 +421,18 @@ class MockRefundService:
                     }
 
     async def execute_original(self, *, context: RefundBusinessContext, order_id: str):
+        fencing = get_fencing_context()
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(
+                            cur,
+                            fencing=fencing,
+                            user_id=context.user_id,
+                            conversation_id=context.conversation_id,
+                            thread_id=context.thread_id,
+                        )
                     await cur.execute(
                         "SELECT amount,currency,payment_status,is_refunded FROM demo_orders "
                         "WHERE order_id=%s AND owner_id=%s FOR UPDATE",
@@ -326,6 +447,16 @@ class MockRefundService:
                     )
                     row = await cur.fetchone()
                     if not row:
+                        raise RefundRejected("refund_context_mismatch")
+                    if fencing is None and "thread_generation" in row:
+                        raise MissingFencingContextError(
+                            "V7 refund execution requires an active fencing context"
+                        )
+                    if (
+                        fencing is not None
+                        and "thread_generation" in row
+                        and (row.get("thread_generation") != fencing.thread_generation)
+                    ):
                         raise RefundRejected("refund_context_mismatch")
                     _check_context(row, context, order_id)
                     await cur.execute(
@@ -394,6 +525,15 @@ class MockRefundService:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor(row_factory=dict_row) as cur:
+                    fencing = get_fencing_context()
+                    if fencing is not None:
+                        await self._lock_and_verify_fencing(
+                            cur,
+                            fencing=fencing,
+                            user_id=context.user_id,
+                            conversation_id=context.conversation_id,
+                            thread_id=context.thread_id,
+                        )
                     await cur.execute(
                         "SELECT order_id FROM refund_requests "
                         "WHERE application_id=%s AND user_id=%s",
@@ -414,6 +554,13 @@ class MockRefundService:
                         (UUID(context.application_id),),
                     )
                     row = await cur.fetchone()
+                    if row and "thread_generation" in row:
+                        if fencing is None:
+                            raise MissingFencingContextError(
+                                "V7 refund rejection requires an active fencing context"
+                            )
+                        if row["thread_generation"] != fencing.thread_generation:
+                            raise RefundRejected("refund_context_mismatch")
                     _check_context(row, context, target["order_id"])
                     if context.approval_id:
                         await cur.execute(

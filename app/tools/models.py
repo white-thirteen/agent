@@ -140,6 +140,7 @@ class ToolExecutionContext:
     refund_context: "RefundBusinessContext | None" = None
     approval_binding: "InterruptBinding | None" = None
     thread_id: str | None = None
+    execution_mode: Literal["normal", "resume", "reconcile"] = "normal"
 
 
 @dataclass(frozen=True, slots=True)

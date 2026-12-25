@@ -13,7 +13,7 @@ from app.context.profiles import TrustedContext, default_prompt_profile_registry
 from app.graph.contracts import GraphProtocolError, NewSupervisorOutput, PendingTask
 from app.graph.state import AgentState
 from app.graph.transfers import apply_route_decision, public_task_messages
-from app.runtime.context import RunExecutionContext
+from app.runtime.context import RunExecutionContext, resolve_context_observation
 from app.runtime.model_gateway import ModelCallContext, ModelCallError
 from app.runtime.models import TaskStatus
 
@@ -114,6 +114,7 @@ def make_supervisor_node(gateway):
             node_id="supervisor.route",
             prompt_profile=supervisor_profile,
             trusted_context=trusted_context,
+            **resolve_context_observation(execution, state_context_ref=state.get("context_ref")),
         )
         for correction in range(2):
             try:
@@ -216,6 +217,9 @@ def make_supervisor_node(gateway):
                 result = await route_node(state, runtime)
                 if runtime.context.scope.context_history_override is not None:
                     result["context_history"] = runtime.context.scope.context_history_override
+                override_id = getattr(runtime.context.scope, "active_override_id", None)
+                if override_id is not None:
+                    result["active_override_id"] = override_id
                 return result
             hot = state["messages"][: len(plan["messages"])]
             actual = [
@@ -243,7 +247,19 @@ def make_supervisor_node(gateway):
         result = await route_node(state, runtime)
         if runtime.context.scope.context_history_override is not None:
             result["context_history"] = runtime.context.scope.context_history_override
-        return {**result, **update}
+        override_id = getattr(runtime.context.scope, "active_override_id", None)
+        if override_id is not None:
+            result["active_override_id"] = override_id
+        node_output = {**result, **update}
+        if update and runtime.context.v7_commit_hook is not None:
+            expected_writes = sorted(
+                [*node_output.items(), ("branch:to:confirm_adoption", None)],
+                key=lambda item: item[0],
+            )
+            await runtime.context.v7_commit_hook.prepare_adoption_commit(
+                state, node_output, expected_writes
+            )
+        return node_output
 
     return supervisor_node
 

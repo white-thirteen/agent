@@ -320,6 +320,11 @@ class ToolExecutor:
 
     async def execute_prepared(self, attempt, *, context):
         """Revalidate a same-run marker and fresh approval before the only write attempt."""
+        if self._reconcile_denied(attempt.call, context):
+            return self._result(
+                attempt.call, context, status="policy_denied", code="reconcile_read_only",
+                message="Tool call is not allowed.",
+            )
         import psycopg
         from psycopg_pool import PoolClosed, PoolTimeout
 
@@ -504,7 +509,24 @@ class ToolExecutor:
             effect_status,
         )
 
+    def _reconcile_denied(self, call, context):
+        if getattr(context, "execution_mode", "normal") != "reconcile":
+            return False
+        definition = self.registry.get(call.name)
+        return bool(definition and (
+            definition.metadata.has_business_side_effects or not definition.metadata.read_only
+            or call.name in {
+                "refund_order", "prepare_refund_application", "register_refund_approval",
+                "close_refund_application", "write_preferences",
+            }
+        ))
+
     async def execute(self, call, *, context):
+        if self._reconcile_denied(call, context):
+            return self._result(
+                call, context, status="policy_denied", code="reconcile_read_only",
+                message="Tool call is not allowed.",
+            )
         if call.name == "write_preferences":
             return self._result(
                 call,

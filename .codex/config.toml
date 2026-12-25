@@ -4,7 +4,7 @@ max_concurrent_threads_per_session = 2
 default_subagent_model = "gpt-6.1-terra"
 default_subagent_reasoning_effort = "high"
 
-# 主 Agent 负责派发、交付审查、验收决策和 Git 集成；阶段转换须用户批准。
-# 默认串行：主 Agent → implementer → qa → 主 Agent。
-# FAIL 交回原 implementer 修复，再由 qa 复测；简单任务无需强制委派。
+# 主 Agent 按任务复杂度与风险选择委派和独立审查，负责验收决策与 Git 集成。
+# 阶段转换按用户授权执行。
+# 独立 QA 发现问题时，按当前任务范围定向修复并复测。
 # 支持 Multi-Agent V2 时优先 fork_turns="none"，只传当前 Task、必读文件、范围与验收标准。

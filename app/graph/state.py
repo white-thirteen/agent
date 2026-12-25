@@ -19,6 +19,7 @@ from app.runtime.models import TaskStatus
 
 
 class AgentState(TypedDict):
+    active_override_id: str | None
     messages: Annotated[list[AnyMessage], add_messages]
     agent_type: AgentType
     user_id: str
@@ -49,6 +50,7 @@ class AgentState(TypedDict):
 
 
 class SpecialistState(TypedDict):
+    active_override_id: str | None
     memory_read_record: dict | None
     memory_context: dict | None
     memory_read_status: str
@@ -92,6 +94,7 @@ def create_turn_state(
     ids = list(saved_task["task_message_ids"]) if pending else []
     ids.append(f"user:{context.run_id}")
     return AgentState(
+        active_override_id=saved_task.get("active_override_id") if pending else None,
         messages=[HumanMessage(content=message, id=f"user:{context.run_id}")],
         public_message_metadata={
             **(saved_task.get("public_message_metadata", {}) if saved_task else {}),

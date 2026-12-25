@@ -28,6 +28,8 @@ class RunScope:
         self._deadline: asyncio.Timeout | None = None
         self._emit = emit
         self._context_view = None
+        self._context_views: list[dict] = []
+        self.adoption_committed = False
         self._selector_receipts = []
         self._selector_pending = None
         self.selection_reservation = None
@@ -35,12 +37,23 @@ class RunScope:
 
     def record_context_view(self, view):
         self._context_view = view
+        if view is not None:
+            self._context_views.append(dict(view))
 
     def record_context_usage(self, usage):
         if self._context_view is not None:
             from dataclasses import asdict
 
             self._context_view = {**self._context_view, "provider_usage": asdict(usage)}
+            if self._context_views:
+                self._context_views[-1] = {
+                    **self._context_views[-1],
+                    "provider_usage": asdict(usage),
+                }
+
+    @property
+    def context_views(self):
+        return list(self._context_views)
 
     @property
     def selector_receipts(self):
