@@ -21,6 +21,7 @@
 | V7-04 | [KV Cache 实施与实测报告](v7/v7-04-kv-cache-optimization-result.md) | 已获用户验收 |
 | V7-05 | [上下文压缩实现与验证](v7/v7-05-context-compaction-result.md) | 已获用户验收 |
 | V7 整体 | [整体工程验收报告](v7/v7-final-acceptance-report.md) | 八层契约核验、三 Specialist 联调、12 轮真实用量、隔离部署与恢复 |
+| V7 正式部署 | [部署与归档回执](v7/v7-deployment-result.md) | 正式 012 迁移、备份还原、V7 启动及业务冒烟 |
 
 ## 文档分类与追溯
 
